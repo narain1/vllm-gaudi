@@ -7,7 +7,7 @@
 
 import os
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Union
 
 import torch
 import vllm_gaudi.extension.kernels as kernels
@@ -20,10 +20,12 @@ from vllm.v1.attention.backend import (AttentionBackend, AttentionImpl, Attentio
                                        AttentionType, MultipleOf)
 from vllm.model_executor.layers.attention.mla_attention import (MLACommonImpl)
 from vllm.model_executor.utils import replace_parameter
+from vllm_gaudi.attention.backends.mla_utils import assemble_prefill_kv
 from vllm_gaudi.attention.ops.hpu_paged_attn import (HPUPagedAttention, HPUPagedAttentionMetadata,
                                                      HPUPagedAttentionMetadataBuilder)
 
 from vllm_gaudi.extension.logger import logger as init_logger
+from vllm_gaudi.kimi_k3_gate import current_config_is_kimi_k3
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.v1.attention.backends.registry import (register_backend, AttentionBackendEnum)
 from vllm._aiter_ops import rocm_aiter_ops
@@ -91,7 +93,7 @@ class HPUAttentionBackend(AttentionBackend):
         HPUPagedAttention.copy_blocks(kv_caches, src_to_dsts)
 
     @staticmethod
-    def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
+    def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
         return [128]
 
 
@@ -127,7 +129,7 @@ class HPUAttentionMetadata(HPUPagedAttentionMetadata, AttentionMetadata):
     # or all decoding. True if all sequences are prompts.
     is_prompt: bool
     block_size: int
-    prep_initial_states: bool
+    prep_initial_states: Union[bool, torch.Tensor]
     slot_mapping: torch.Tensor
     attn_bias: Optional[torch.Tensor]
     seq_lens_tensor: Optional[torch.Tensor]
@@ -193,6 +195,8 @@ class HPUMLAImpl(MLACommonImpl[HPUAttentionMetadata], torch.nn.Module):
     ) -> None:
         torch.nn.Module.__init__(self)
 
+        # Kimi-K3 only: id-based fetch of the prefix blocks (see _set_fetch_by_id); other models keep upstream.
+        self.fetch_by_id_toggle = current_config_is_kimi_k3()
         self.num_heads = num_heads
         self.head_size = head_size
         self.scale = float(scale)
@@ -260,6 +264,14 @@ class HPUMLAImpl(MLACommonImpl[HPUAttentionMetadata], torch.nn.Module):
                                                  f"heads in the layer. Sinks shape: {sinks.shape}, "
                                                  f"num_heads: {num_heads}.")
 
+        self.topk_indices_buffer = kwargs.get('topk_indices_buffer')
+        self.is_sparse = self.topk_indices_buffer is not None
+        if self.is_sparse and kv_cache_dtype == 'fp8_inc':
+            raise NotImplementedError("fp8 kv cache is not supported with DSA attention backend")
+
+    def record_logical_topk_ready(self) -> None:
+        pass
+
     def forward_mha(  # type: ignore
             self, q: torch.Tensor, latent_vec_k: torch.Tensor, k_cache: torch.Tensor,
             attn_metadata: HPUAttentionMetadata) -> torch.Tensor:
@@ -270,6 +282,10 @@ class HPUMLAImpl(MLACommonImpl[HPUAttentionMetadata], torch.nn.Module):
             # Patch for vllm-gaudi kv_cache tuple format.
             if isinstance(k_cache, tuple):
                 k_cache = k_cache[0]  # Use only key_cache for MLA
+            # Prefix blocks are raw scattered ids, so the
+            # contiguous-PA fetch must gather by id (cache[:n] would read wrong rows).
+            if self.fetch_by_id_toggle:
+                _set_fetch_by_id(self.latent_cache_k, True)
             past = self.latent_cache_k.fetch_from_cache(k_cache.unflatten(0, (-1, attn_metadata.block_size)),
                                                         attn_metadata.block_list)
             past = past.view(-1, past.shape[-1])
@@ -277,15 +293,8 @@ class HPUMLAImpl(MLACommonImpl[HPUAttentionMetadata], torch.nn.Module):
             latent_vec_k = current
         # =========================== #
 
-        k_c_normed, k_pe = latent_vec_k.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
-        k_pe = k_pe.view(-1, 1, self.qk_rope_head_dim)
-
-        kv_nope = self.kv_b_proj(k_c_normed)[0]\
-            .view(-1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim)
-        k_nope, v = kv_nope\
-            .split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
-
-        k = torch.cat((k_nope, k_pe.expand((*k_nope.shape[:-1], -1))), dim=-1)
+        k, v = assemble_prefill_kv(latent_vec_k, self.kv_b_proj, self.kv_lora_rank, self.qk_rope_head_dim,
+                                   self.num_heads, self.qk_nope_head_dim, self.v_head_dim)
 
         if not self.use_merged_prefill:
             assert attn_metadata.seq_lens_tensor is not None, \
@@ -335,6 +344,10 @@ class HPUMLAImpl(MLACommonImpl[HPUAttentionMetadata], torch.nn.Module):
         query = torch.cat([q_nope, q_pe], dim=-1)
         key_cache = k_cache.unsqueeze(1) if k_cache is not None else None
         value_cache = None
+        # Decode block_list is the contiguous-identity layout under contiguous PA:
+        # keep the zero-copy slice fetch instead of an index_select gather.
+        if self.fetch_by_id_toggle:
+            _set_fetch_by_id(self.latent_cache_k, False)
         output = HPUPagedAttention.forward_decode(query=query,
                                                   key_cache=key_cache,
                                                   value_cache=value_cache,
@@ -353,19 +366,42 @@ class HPUMLAImpl(MLACommonImpl[HPUAttentionMetadata], torch.nn.Module):
                                                   kv_lora_rank=self.kv_lora_rank)
         return output
 
+    def forward_mqa_sparse(self, q, k_cache, attn_metadata, topk_indices):
+        """Attend with an absorbed query to top-k physical latent-cache slots.
+
+        q contains [q_nope @ W_UK_T, q_rope]. Return latent values for the
+        owning MLA layer's W_UV projection. A slot of -1 denotes padding.
+        """
+        if isinstance(k_cache, tuple):
+            k_cache = k_cache[0]
+        batch_size = q.shape[0]
+        topk = topk_indices.shape[1]
+        topk_indices = topk_indices[:batch_size]
+        pad_mask = topk_indices == -1
+
+        flat_idx = topk_indices.clamp(min=0).reshape(-1)
+        selected = k_cache[flat_idx].view(batch_size, topk, self.kv_lora_rank + self.qk_rope_head_dim)
+        logits = torch.bmm(q, selected.transpose(1, 2)).float() * self.scale
+        logits = logits.masked_fill(pad_mask.unsqueeze(1), torch.finfo(torch.float32).min)
+        attn = logits.softmax(dim=-1).masked_fill(pad_mask.unsqueeze(1), 0).to(q.dtype)
+        out = torch.bmm(attn, selected[..., :self.kv_lora_rank])
+        return out.reshape(batch_size, self.num_heads * self.kv_lora_rank)
+
     # NOTE(Xinyu): Make the loaded weight contiguous to avoid the transpose
     # during each graph execution
     def process_weights_after_loading(self, act_dtype: torch.dtype):
         super().process_weights_after_loading(act_dtype)
-        # Since vllm#48251 the base process_weights_after_loading registers
-        # W_UV and W_UK_T as nn.Parameter (via replace_parameter), so a plain
-        # tensor reassignment raises TypeError. Route the contiguous/.to("hpu")
-        # update back through replace_parameter to preserve the registration.
-        # When INC CPU-first loading is active the source weights live on CPU,
-        # making these derived tensors CPU-resident too — which then causes a
-        # device mismatch at the bmm calls in forward.  Explicitly place on HPU.
-        replace_parameter(self, "W_UV", self.W_UV.contiguous().to("hpu"))
-        replace_parameter(self, "W_UK_T", self.W_UK_T.contiguous().to("hpu"))
+        # Upstream moved MLA weight packing off the attention impl onto the
+        # MLAAttention module, so the base process_weights_after_loading is now
+        # the AttentionImplBase no-op and W_UV/W_UK_T are no longer registered on
+        # the impl. Only massage them when this impl actually owns them: they are
+        # registered as nn.Parameter, so route through replace_parameter to keep
+        # the registration; .to("hpu") avoids a CPU/HPU bmm device mismatch under
+        # INC CPU-first loading.
+        for name in ("W_UV", "W_UK_T"):
+            weight = getattr(self, name, None)
+            if weight is not None:
+                replace_parameter(self, name, weight.contiguous().to("hpu"))
 
     # NOTE(Chendi): PR25184 using output buffer as default, which can't be used in HPU Graph,
     # so we override and always return a new tensor
@@ -508,8 +544,8 @@ class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
         self,
         layer: AttentionLayer,
         query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
+        key: Optional[torch.Tensor],
+        value: Optional[torch.Tensor],
         kv_cache: torch.Tensor,
         attn_metadata: HPUAttentionMetadata,
         output: Optional[torch.Tensor] = None,
@@ -518,8 +554,10 @@ class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
 
         Args:
             query: shape = [num_tokens, num_heads * head_size]
-            key: shape = [num_tokens, num_kv_heads * head_size]
-            value: shape = [num_tokens, num_kv_heads * head_size]
+            key: shape = [num_tokens, num_kv_heads * head_size], None on
+                KV-shared layers that project Q only
+            value: shape = [num_tokens, num_kv_heads * head_size], None on
+                KV-shared layers that project Q only
             kv_cache = [2, num_blocks, block_size * num_kv_heads * head_size]
             attn_metadata: Metadata for attention.
         Returns:
@@ -550,8 +588,12 @@ class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
         else:
             batch_size, seq_len, hidden_size = query.shape
 
-        key = key.view(-1, self.num_kv_heads, self.head_size)
-        value = value.view(-1, self.num_kv_heads, self.head_size)
+        # key/value are None on KV-shared (YOCO) layers since vllm#54917: those
+        # layers project Q only and read K/V back from the target layer's cache.
+        if key is not None:
+            key = key.view(-1, self.num_kv_heads, self.head_size)
+        if value is not None:
+            value = value.view(-1, self.num_kv_heads, self.head_size)
         slot_mapping = attn_metadata.slot_mapping.flatten() if attn_metadata.slot_mapping is not None else None
         key_cache = None
         value_cache = None
@@ -560,11 +602,11 @@ class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
         if kv_cache is not None and isinstance(kv_cache, tuple):
             key_cache, value_cache, k_scales, v_scales = \
                 HPUPagedAttention.split_kv_cache(kv_cache, self.num_kv_heads, self.head_size)
-            if key.dtype == torch.float32 and key.dtype != key_cache.dtype:
+            if key is not None and key.dtype == torch.float32 and key.dtype != key_cache.dtype:
                 key = key.to(key_cache.dtype)
-            if value.dtype == torch.float32 and value.dtype != value_cache.dtype:
+            if value is not None and value.dtype == torch.float32 and value.dtype != value_cache.dtype:
                 value = value.to(value_cache.dtype)
-            if query.dtype != key.dtype:
+            if key is not None and query.dtype != key.dtype:
                 query = query.to(key.dtype)
             if self.kv_sharing_target_layer_name is None:
                 # Reshape the input keys and values and store them in the cache.
@@ -582,18 +624,30 @@ class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
                                            scales=v_scales,
                                            block_size=attn_metadata.block_size,
                                            is_prompt=attn_metadata.is_prompt)
-            elif attn_metadata.is_prompt and slot_mapping is not None:
-                # KV sharing (YOCO): the local key/value are intentionally
-                # un-normed/un-RoPE'd (see Gemma4Attention shared-layer path).
-                # Read the target layer's normalized+RoPE'd K/V back from the
-                # shared cache at these slots (it wrote them earlier this pass).
-                key = key_cache.index_select(0, slot_mapping).view(key.shape)
-                value = value_cache.index_select(0, slot_mapping).view(value.shape)
+            elif slot_mapping is not None and (attn_metadata.is_prompt or seq_len > 1):
+                # KV sharing (YOCO): the local key/value are absent (vllm#54917)
+                # or un-normed/un-RoPE'd on older vLLM. Either way read the
+                # target layer's normalized+RoPE'd K/V back from the shared
+                # cache at these slots (it wrote them earlier this pass). The
+                # cache is [num_blocks * block_size, num_kv_heads, head_size],
+                # so the gather already has the per-token K/V layout.
+                key = key_cache.index_select(0, slot_mapping)
+                value = value_cache.index_select(0, slot_mapping)
 
         if attn_metadata.is_prompt or seq_len > 1:
             # Prompt run.
             query_shape = (batch_size, seq_len, self.num_heads, self.head_size)
             kv_shape = (batch_size, -1, self.num_kv_heads, self.head_size)
+
+            if key is None or value is None:
+                # KV-shared layer with no cache to read back from, i.e. the
+                # memory-profiling run before the KV cache exists. Feed zeros so
+                # the prompt kernel still sees well-shaped K/V.
+                zeros = torch.zeros((batch_size * seq_len, self.num_kv_heads, self.head_size),
+                                    dtype=query.dtype,
+                                    device=query.device)
+                key = zeros if key is None else key
+                value = zeros if value is None else value
 
             attn_bias = attn_metadata.attn_bias
             position_bias = None
@@ -626,6 +680,9 @@ class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
             _set_fetch_by_id(self.k_cache, True)
             _set_fetch_by_id(self.v_cache, True)
 
+            if self.sliding_window and hasattr(attn_metadata, 'window_block_list') \
+                    and attn_metadata.window_block_list is not None:
+                block_list = attn_metadata.window_block_list
             common_args = self.common_attention_args(block_list, key_cache, value_cache, attn_metadata.block_size,
                                                      k_scales, v_scales)
 
@@ -655,10 +712,16 @@ class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
             # Decoding run.
             # GAUDISW-248985: decode block_list is the contiguous-identity layout, so
             # keep the zero-copy slice fetch (cache[:n]); only prefill needs gather.
+            # Exception: sliding window with contiguous PA needs gather-by-id because
+            # window_block_list contains scattered block IDs (not identity layout).
             _set_fetch_by_id(self.k_cache, False)
             _set_fetch_by_id(self.v_cache, False)
+
             if self.sliding_window and \
                 attn_metadata.window_block_list is not None:
+                # Sliding window blocks are not contiguous - need gather-by-id
+                _set_fetch_by_id(self.k_cache, True)
+                _set_fetch_by_id(self.v_cache, True)
                 block_list = attn_metadata.window_block_list
                 block_groups = attn_metadata.window_block_groups
                 block_mapping = attn_metadata.window_block_mapping

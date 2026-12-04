@@ -2,9 +2,12 @@
 """A GPU worker class."""
 import contextlib
 import gc
+import itertools
 import math
 import os
 import queue
+import sys
+import threading
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Optional, cast
 
@@ -12,6 +15,7 @@ import torch
 import torch.distributed
 import torch.nn as nn
 import habana_frameworks.torch as htorch
+import vllm.ir
 from vllm.tasks import SupportedTask
 from vllm_gaudi.extension.debug import init_debug_logger
 from vllm_gaudi.extension.defragmentation import OnlineDefragmenter
@@ -27,12 +31,15 @@ from vllm.distributed.kv_transfer import (
 )
 from vllm.distributed.parallel_state import get_pp_group, get_tp_group
 from vllm.utils.torch_utils import (STR_DTYPE_TO_TORCH_DTYPE, get_dtype_size, set_random_seed)
-from vllm.v1.kv_cache_interface import (FullAttentionSpec, KVCacheConfig, KVCacheSpec, MambaSpec)
+from vllm.v1.kv_cache_interface import (AttentionSpec, KVCacheConfig, KVCacheLayerConfig, MambaSpec)
 from vllm.v1.outputs import (DraftTokenIds, AsyncModelRunnerOutput, ModelRunnerOutput)
 from vllm.v1.worker.utils import bind_kv_cache
 from vllm_gaudi.extension.bucketing.common import HPUBucketingManager
 from vllm_gaudi.utils import is_fake_hpu
-from vllm_gaudi.v1.worker.hpu_model_runner import HPUModelRunner, _GDN_MAMBA_TYPES
+from vllm_gaudi.v1.worker.host_headroom import host_identity, host_memory_headroom_bytes
+from vllm_gaudi.kimi_k3_gate import is_kimi_k3_vllm_config
+from vllm_gaudi.v1.worker.hpu_affinity import apply_affinity
+from vllm_gaudi.v1.worker.hpu_model_runner import (HPUModelRunner, _GDN_MAMBA_TYPES, _rebind_moe_expert_weights)
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 from vllm_gaudi.extension.logger import logger as init_logger
@@ -41,7 +48,7 @@ logger = init_logger()
 _QUANT_CONFIG_UNCHANGED = object()
 
 if TYPE_CHECKING:
-    from vllm.v1.core.scheduler import GrammarOutput, SchedulerOutput
+    from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 
 
 def setup_step_profiler(steps):
@@ -50,6 +57,212 @@ def setup_step_profiler(steps):
     step_start, step_end = steps
     active = step_end - step_start + 1
     return setup_profiler(warmup=0, active=active)
+
+
+def _release_hpu_device_cache() -> None:
+    """Force-empty the HPU device memory cache."""
+    with contextlib.suppress(Exception):
+        torch.hpu.synchronize()
+        torch.hpu.empty_cache()
+        torch.hpu.synchronize()
+
+
+def _trim_host_python_allocator(release_hpu_device: bool = False) -> None:
+    """Return freed host RSS pages to the OS.
+
+    Tries glibc's ``malloc_trim`` first, but many deployment images run with
+    ``LD_PRELOAD=libtcmalloc.so`` (gperftools), which replaces malloc/free entirely and
+    ignores ``malloc_trim`` \u2014 freed model weights then sit in tcmalloc's page heap
+    instead of being returned to the OS, so host RSS never drops after destroy. Also call
+    tcmalloc's own ``MallocExtension_ReleaseFreeMemory`` when that allocator is loaded.
+    The symbol is looked up in the already-loaded process image only: dlopen()ing
+    tcmalloc into a process that allocated with glibc malloc corrupts the heap.
+    """
+    gc.collect()
+    import ctypes
+    with contextlib.suppress(Exception):
+        malloc_trim = ctypes.CDLL("libc.so.6").malloc_trim
+        malloc_trim.argtypes = [ctypes.c_size_t]
+        malloc_trim.restype = ctypes.c_int
+        malloc_trim(0)
+    with contextlib.suppress(Exception):
+        release_free_memory = getattr(ctypes.CDLL(None), "MallocExtension_ReleaseFreeMemory", None)
+        if release_free_memory is not None:
+            release_free_memory.argtypes = []
+            release_free_memory.restype = None
+            release_free_memory()
+    if release_hpu_device:
+        _release_hpu_device_cache()
+
+
+def _process_is_exiting() -> bool:
+    # threading._shutdown() stops the main thread before any atexit handler or
+    # weakref.finalize callback runs, while sys.is_finalizing() is still False there,
+    # so this holds regardless of atexit registration order.
+    return sys.is_finalizing() or not threading.main_thread().is_alive()
+
+
+def _device_resident_model_bytes(model: nn.Module) -> int:
+    """Bytes of parameter/buffer storage not on CPU, counting shared storages once."""
+    seen: set[int] = set()
+    total = 0
+    for tensor in itertools.chain(model.parameters(), model.buffers()):
+        if tensor.device.type == "cpu":
+            continue
+        try:
+            storage = tensor.untyped_storage()
+            data_ptr = storage.data_ptr()
+            nbytes = storage.nbytes()
+        except Exception:
+            # Overcounting only makes the host guard stricter; skipping could let it pass into an OOM.
+            with contextlib.suppress(Exception):
+                total += tensor.numel() * tensor.element_size()
+            continue
+        if data_ptr in seen:
+            continue
+        seen.add(data_ptr)
+        total += nbytes
+    return total
+
+
+_STRAY_ATTR_SKIP = frozenset({
+    "_parameters",
+    "_buffers",
+    "_modules",
+    "_non_persistent_buffers_set",
+    "_backward_pre_hooks",
+    "_backward_hooks",
+    "_is_full_backward_hook",
+    "_forward_hooks",
+    "_forward_hooks_with_kwargs",
+    "_forward_hooks_always_called",
+    "_forward_pre_hooks",
+    "_forward_pre_hooks_with_kwargs",
+    "_state_dict_hooks",
+    "_state_dict_pre_hooks",
+    "_load_state_dict_pre_hooks",
+    "_load_state_dict_post_hooks",
+})
+
+
+def _is_shared_cached_module(mod) -> bool:
+    """True for modules vLLM caches process-wide and reuses across LLM() instances.
+
+    vllm.model_executor.layers.rotary_embedding.get_rope() memoizes RotaryEmbedding
+    instances in a module-level _ROPE_DICT keyed only by rope params (head_size,
+    rotary_dim, max_position, base, dtype, ...) - not by model identity. In-process
+    model swap can load a different model that happens to share the
+    same rope key, which then gets back the *same* cached RotaryEmbedding object. Its
+    buffers (cos_sin_cache) must never be zeroed on destroy, or that corruption leaks
+    into every future model load that hits the same cache key.
+    """
+    with contextlib.suppress(Exception):
+        from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbeddingBase
+        if isinstance(mod, RotaryEmbeddingBase):
+            return True
+    return False
+
+
+def _drop_stray_tensor_refs(model) -> None:
+    """Clear plain-attribute tensor views that nn.Module.parameters()/buffers() can't reach.
+
+    Mirrors hpu_model_runner._move_remaining_tensors_to_device's module-attribute walk, but
+    clears instead of moving. Needed because e.g. MoeMatmul.weight/.bias (per-expert weight
+    views) and INC scale-inverse caches are plain tensor attributes, not registered
+    Parameters/buffers, so they keep the underlying storage resident after the registered
+    Parameters are zeroed.
+    """
+
+    def _clear(obj):
+        if isinstance(obj, (torch.nn.Module, torch.nn.Parameter)):
+            return obj
+        if isinstance(obj, torch.Tensor):
+            return torch.empty(0, device=obj.device)
+        if isinstance(obj, list):
+            return [_clear(item) for item in obj]
+        if isinstance(obj, tuple):
+            return tuple(_clear(item) for item in obj)
+        if isinstance(obj, dict):
+            return {k: _clear(v) for k, v in obj.items()}
+        return obj
+
+    for mod in model.modules():
+        if _is_shared_cached_module(mod):
+            continue
+        for attr_name in list(mod.__dict__.keys()):
+            if attr_name in _STRAY_ATTR_SKIP:
+                continue
+            if attr_name in mod._parameters or attr_name in mod._buffers or attr_name in mod._modules:
+                continue
+            obj = mod.__dict__[attr_name]
+            if isinstance(obj, (torch.Tensor, list, tuple, dict)):
+                mod.__dict__[attr_name] = _clear(obj)
+
+
+def _finalize_inc(runner) -> None:
+    # Raising here would skip destroy_model_parallel() in WorkerProc.shutdown, and
+    # shutdown_inc() runs at most once per process, so a failed measurement dump is final.
+    try:
+        runner.shutdown_inc()
+    except Exception:
+        logger.warning("INC finalization failed during worker shutdown", exc_info=True)
+
+
+def _release_runner_host_memory(runner, finalize_inc: bool = False, fallback_model=None) -> None:
+    """Drop the runner's model weights/buffers so stale host memory can't survive a swap.
+
+    ``finalize_inc=True`` additionally runs ``shutdown_inc()`` and empties the HPU
+    device cache; only safe to do once during a final worker shutdown — running it
+    before an in-process reload leaves the runner unusable for the next ``generate()``.
+
+    ``fallback_model``: callers may zero the runner's registered parameters
+    and set ``runner.model = None`` themselves before triggering worker shutdown,
+    which hides the model from this function entirely and prevents the stray
+    plain-attribute tensor views (MoE weight views, INC scale caches) from ever
+    being cleared — they aren't reachable through ``model.parameters()``/
+    ``.buffers()`` and only this function's ``_drop_stray_tensor_refs`` walk
+    clears them. ``HPUWorker`` keeps its own reference to the loaded model
+    (independent of ``runner.model``) precisely so it can still be passed here.
+    """
+    if runner is None:
+        return
+    # shutdown_inc() needs the intact model to finalize INC calibration (measurement
+    # dump), so it has to run before any weights are released, and against the
+    # fallback model when a caller already cleared runner.model.
+    if finalize_inc and hasattr(runner, "shutdown_inc"):
+        borrowed = getattr(runner, "model", None) is None and fallback_model is not None
+        if borrowed:
+            runner.model = fallback_model
+        _finalize_inc(runner)
+        if borrowed:
+            runner.model = None
+    if hasattr(runner, "kv_caches"):
+        runner.kv_caches = []
+    if hasattr(runner, "defragmenter"):
+        runner.defragmenter = None
+    with contextlib.suppress(Exception):
+        from vllm_gaudi.v1.worker.hpu_model_runner import HpuModelAdapter
+        model = getattr(runner, "model", None)
+        if isinstance(model, HpuModelAdapter):
+            runner.model = model.model
+    model = getattr(runner, "model", None)
+    if model is None:
+        model = fallback_model
+    if model is not None:
+        for mod in model.modules():
+            if _is_shared_cached_module(mod):
+                continue
+            for tensor in list(mod.parameters(recurse=False)):
+                with contextlib.suppress(Exception):
+                    tensor.data = torch.empty(0, device=tensor.data.device)
+            for tensor in list(mod.buffers(recurse=False)):
+                with contextlib.suppress(Exception):
+                    tensor.data = torch.empty(0, device=tensor.data.device)
+        with contextlib.suppress(Exception):
+            _drop_stray_tensor_refs(model)
+    runner.model = None
+    if finalize_inc:
+        _release_hpu_device_cache()
 
 
 class HPUWorker(WorkerBase):
@@ -71,6 +284,10 @@ class HPUWorker(WorkerBase):
         self.parallel_config.rank = rank
         self.distributed_init_method = distributed_init_method
         self.is_driver_worker = is_driver_worker
+        # As WorkerBase.__init__: without this, vLLM IR ops (RoPE since vllm-project/vllm#58838) run as opaque
+        # torch custom ops, which the HPU compile backend cannot trace.
+        vllm_config.kernel_config.ir_op_priority.set_default()
+        vllm.ir.set_default_torch_wrap(vllm_config.compilation_config.ir_enable_torch_wrap)
 
         if self.cache_config.cache_dtype == "auto":
             self.cache_dtype = self.model_config.dtype
@@ -89,6 +306,12 @@ class HPUWorker(WorkerBase):
         self.kv_cache_config = None
         self._model_runner_stash: dict[tuple[object, ...], HPUModelRunner] = {}
         self._model_runner_state_stash: dict[tuple[object, ...], dict[str, Any]] = {}
+        # Own reference to the loaded model, independent of model_runner.model,
+        # which callers may clear before shutdown(); shutdown() still needs it to
+        # finalize INC and drop stray tensor views. As a consequence, clearing
+        # model_runner.model alone does not free the model before shutdown() or
+        # unload_model().
+        self._loaded_model_ref: Any = None
 
     def _apply_vllm_config(self, vllm_config: VllmConfig) -> None:
         self.vllm_config = vllm_config
@@ -162,6 +385,11 @@ class HPUWorker(WorkerBase):
         init_worker_distributed_environment(self.vllm_config, self.rank, self.distributed_init_method, self.local_rank)
         # Set random seed.
         set_random_seed(self.model_config.seed)
+        # The device is open now (the opened /dev/accel node identifies the card); threads created from here on
+        # inherit the mask and the ones that already exist are pinned explicitly.
+        # Kimi-K3 only; other models keep the upstream behaviour (no affinity handling).
+        if is_kimi_k3_vllm_config(self.vllm_config):
+            apply_affinity(self.rank, self.local_rank)
         with set_current_vllm_config(self.vllm_config):
             self.model_runner = HPUModelRunner(vllm_config=self.vllm_config, is_driver_worker=self.is_driver_worker)
         self.init_profiler()
@@ -169,11 +397,20 @@ class HPUWorker(WorkerBase):
     def shutdown(self):
         self._model_runner_stash.clear()
         self._model_runner_state_stash.clear()
+        if _process_is_exiting():
+            # The HPU device may already be released here; allocating or synchronizing
+            # on it re-creates the device and segfaults. The OS reclaims memory anyway.
+            if self.model_runner is not None and hasattr(self.model_runner, "shutdown_inc"):
+                _finalize_inc(self.model_runner)
+            self._loaded_model_ref = None
+            return
         if self.model_runner is not None:
-            getattr(self.model_runner, 'shutdown_inc', lambda: None)()
+            _release_runner_host_memory(self.model_runner, finalize_inc=True, fallback_model=self._loaded_model_ref)
+        self._loaded_model_ref = None
+        _trim_host_python_allocator(release_hpu_device=True)
 
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        return self.model_runner.get_kv_cache_spec()  # type: ignore[union-attr]
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
+        return self.model_runner.get_kv_cache_layer_configs()  # type: ignore[union-attr]
 
     def reset_encoder_cache(self) -> None:
         self.model_runner.reset_encoder_cache()  # type: ignore[union-attr]
@@ -201,14 +438,11 @@ class HPUWorker(WorkerBase):
                 }
                 self.model_runner = None
                 HPUBucketingManager.deactivate()
+            self._loaded_model_ref = None
             # Preserve previous KV cache metadata in stash for rollback.
             self.model_sleeping = False
             self.kv_cache_sleeping = False
-            gc.collect()
-            with contextlib.suppress(Exception):
-                import ctypes
-                libc = ctypes.CDLL("libc.so.6")
-                libc.malloc_trim(0)
+            _trim_host_python_allocator()
             with contextlib.suppress(Exception):
                 torch.hpu.synchronize()
         msg = f"Stashing model runner took {m.get_summary_string()}"
@@ -264,6 +498,7 @@ class HPUWorker(WorkerBase):
                 )
         with set_current_vllm_config(self.vllm_config):
             self.model_runner.load_model()  # type: ignore[union-attr]
+        self._loaded_model_ref = getattr(self.model_runner, "model", None)
 
         self.model_sleeping = False
         self.kv_cache_sleeping = False
@@ -287,6 +522,7 @@ class HPUWorker(WorkerBase):
 
         self.model_runner = self._model_runner_stash.pop(stash_key)
         stashed_state = self._model_runner_state_stash.pop(stash_key, {})
+        self._loaded_model_ref = getattr(self.model_runner, "model", None)
 
         bucketing_manager = getattr(self.model_runner, "bucketing_manager", None)
         if bucketing_manager is not None:
@@ -334,10 +570,13 @@ class HPUWorker(WorkerBase):
         # Execute a forward pass with dummy inputs to profile the memory usage
         # of the model.
         kv_caches: dict[str, torch.Tensor] = {}
-        kv_cache_spec = self.model_runner.get_kv_cache_spec()  # type: ignore[union-attr]
+        kv_cache_spec = {
+            name: layer_config.spec
+            for name, layer_config in self.model_runner.get_kv_cache_layer_configs().items()  # type: ignore[union-attr]
+        }
         single_kv_block_size_bytes = 0
         for layer_name, layer_spec in kv_cache_spec.items():
-            if isinstance(layer_spec, FullAttentionSpec):
+            if isinstance(layer_spec, AttentionSpec):
                 dtype = layer_spec.dtype
                 if dtype == torch.float8_e4m3fn and os.environ.get('QUANT_CONFIG', None) is not None and \
                     os.environ.get('VLLM_DYNAMIC_KV_QUANT', None) is not None and not self.model_config.use_mla:
@@ -413,16 +652,17 @@ class HPUWorker(WorkerBase):
             graph_reserved_mem = 0.0 if self.model_config.enforce_eager else 0.1
             logger.warning("Invalid VLLM_GRAPH_RESERVED_MEM value, using default %s", graph_reserved_mem)
         graph_headroom = 1 - graph_reserved_mem
-        available_hpu_memory = free_hpu_memory * \
-            self.cache_config.gpu_memory_utilization
-        hpu_memory_margin = free_hpu_memory * (1 - self.cache_config.gpu_memory_utilization)
+        # gpu_memory_utilization defaults to None upstream; the resolved value applies the default.
+        gpu_memory_utilization = self.cache_config.resolved_gpu_memory_utilization
+        available_hpu_memory = free_hpu_memory * gpu_memory_utilization
+        hpu_memory_margin = free_hpu_memory * (1 - gpu_memory_utilization)
         self.model_runner.mem_margin = hpu_memory_margin  # type: ignore[union-attr]
         cache_size_bytes = available_hpu_memory * graph_headroom
         graph_headroom_bytes = available_hpu_memory * (1 - graph_headroom)
         dummy_block_headroom = single_kv_block_size_bytes
         msg = (f"Free device memory: {format_bytes(free_hpu_memory)}, "
                f"{format_bytes(available_hpu_memory)} usable "
-               f"(gpu_memory_utilization={self.cache_config.gpu_memory_utilization}),"
+               f"(gpu_memory_utilization={gpu_memory_utilization}),"
                f" {format_bytes(graph_headroom_bytes)} reserved for HPUGraphs "
                f"(VLLM_GRAPH_RESERVED_MEM={graph_reserved_mem}), "
                f"{format_bytes(dummy_block_headroom)} reserved for KV cache dummy "
@@ -439,6 +679,7 @@ class HPUWorker(WorkerBase):
         runner_kv_caches = []
         gc.collect()
         available = cache_size_bytes - dummy_block_headroom
+        available -= self.model_runner.get_encoder_cache_bytes()  # type: ignore[union-attr]
 
         # For hybrid models (attention + recurrent layers), the GPU
         # backend shares a single raw buffer across spec types via
@@ -446,23 +687,33 @@ class HPUWorker(WorkerBase):
         # (torch.compile can't handle as_strided mixed-dtype views).
         # Reduce reported memory so the scheduler computes fewer
         # num_blocks that fit the HPU separate-allocation model.
-        has_attn = any(isinstance(s, FullAttentionSpec) for s in kv_cache_spec.values())
+        has_attn = any(isinstance(s, AttentionSpec) for s in kv_cache_spec.values())
         has_gdn = any(isinstance(s, MambaSpec) and s.mamba_type in _GDN_MAMBA_TYPES for s in kv_cache_spec.values())
         has_standard_mamba = any(
             isinstance(s, MambaSpec) and s.mamba_type not in _GDN_MAMBA_TYPES for s in kv_cache_spec.values())
+        # HPUModelRunner.__init__ runs before determine_available_memory
+        # in this process and sets VLLM_COMPACT_GDN whenever the model has
+        # GDN layers (auto-enabled, or auto-disabled for PD disaggregated
+        # serving). The "0" fallback is therefore only reached by non-GDN
+        # models, where this flag never applies.
         compact_gdn = os.environ.get("VLLM_COMPACT_GDN", "0").strip().lower() in ("1", "true")
-        if has_attn and has_gdn and not compact_gdn:
-            # When compact GDN is OFF, GDN state scales with num_blocks
-            # just like ATN.  GPU shares one raw buffer via as_strided,
-            # but HPU allocates separate tensors per spec type, so the
-            # total per-block cost is real_attn + real_mamba (not
-            # max(real_attn, real_mamba)).  Reduce reported memory so
-            # the scheduler computes fewer num_blocks that fit.
-            # When compact GDN is ON, GDN state is a small fixed
-            # allocation (max_reqs * num_groups + 2), independent of
-            # num_blocks, so no adjustment is needed.
+        # With prefix caching the compact GDN rows mirror the block table,
+        # so the GDN region scales with num_blocks and the block-scaled
+        # adjustment below applies to it as well.
+        gdn_scales_with_blocks = not compact_gdn or self.cache_config.enable_prefix_caching
+        if has_attn and has_gdn and gdn_scales_with_blocks:
+            # When GDN state scales with num_blocks (non-compact GDN, or
+            # compact GDN with prefix caching) just like ATN: the GPU
+            # shares one raw buffer via as_strided, but HPU allocates
+            # separate tensors per spec type, so the total per-block cost
+            # is real_attn + real_mamba (not max(real_attn, real_mamba)).
+            # Reduce reported memory so the scheduler computes fewer
+            # num_blocks that fit.  With compact GDN off prefix caching
+            # the GDN state is a small fixed allocation
+            # (max_reqs * num_groups + 2), independent of num_blocks, so
+            # no adjustment is needed there.
             padded_page = next(iter(kv_cache_spec.values())).page_size_bytes
-            real_attn = next(s.real_page_size_bytes for s in kv_cache_spec.values() if isinstance(s, FullAttentionSpec))
+            real_attn = next(s.real_page_size_bytes for s in kv_cache_spec.values() if isinstance(s, AttentionSpec))
             real_mamba = next(
                 sum(math.prod(sh) * get_dtype_size(dt) for sh, dt in zip(s.shapes, s.dtypes))
                 for s in kv_cache_spec.values() if isinstance(s, MambaSpec) and s.mamba_type in _GDN_MAMBA_TYPES)
@@ -483,7 +734,7 @@ class HPUWorker(WorkerBase):
             # naive_mamba_cache_sharing path allocates independent
             # tensors per layer type, so the real per-block cost is
             # attn_page + mamba_state (not max(attn, mamba)).
-            attn_page_size = next(s.page_size_bytes for s in kv_cache_spec.values() if isinstance(s, FullAttentionSpec))
+            attn_page_size = next(s.page_size_bytes for s in kv_cache_spec.values() if isinstance(s, AttentionSpec))
             mamba_state_per_block = next(
                 sum(math.prod(sh) * get_dtype_size(dt) for sh, dt in zip(s.shapes, s.dtypes))
                 for s in kv_cache_spec.values() if isinstance(s, MambaSpec) and s.mamba_type not in _GDN_MAMBA_TYPES)
@@ -501,7 +752,7 @@ class HPUWorker(WorkerBase):
         # (bytes). Most models route through get_num_blocks() which casts to
         # int, but gemma4's heterogeneous KV layout (interleaved sliding/full
         # layers with different page_size_bytes) collapses into a single
-        # UniformTypeKVCacheSpecs group whose num_blocks math
+        # heterogeneous KV cache group whose num_blocks math
         # (`available_memory // page_size_bytes`) does NOT cast. A float
         # available_memory then yields a float num_blocks, which the
         # scheduler's BlockPool rejects via `isinstance(num_gpu_blocks, int)`.
@@ -608,6 +859,32 @@ class HPUWorker(WorkerBase):
     def execute_dummy_batch(self) -> None:
         self.model_runner._dummy_run(1)  # type: ignore[union-attr]
 
+    def synchronize_device(self) -> None:
+        """Block until in-flight HPU work completes.
+
+        Overrides WorkerBase, whose default calls torch.accelerator.synchronize(). HPU registers as a
+        torch accelerator but rejects a device-wide multi-stream wait, so the base default raises
+        RuntimeError once EngineCore broadcasts "synchronize_device" on every pause (e.g. LLM.sleep()).
+        """
+        if is_fake_hpu():
+            return
+        torch.hpu.synchronize()
+
+    def probe_forward(self) -> str | None:
+        """Readiness probe of /health_generate (vllm#60505): one dummy step, then wait for the device.
+
+        The same dummy step as execute_dummy_batch: a decode, or a one-token prefill on a KV producer. EngineCore calls
+        it only while idle. Returns the error instead of
+        raising it, as WorkerBase.probe_forward documents, so the executor reads every worker's reply.
+        """
+        try:
+            self.model_runner._dummy_run(1)  # type: ignore[union-attr]
+            self.synchronize_device()
+        except Exception as e:
+            logger.exception("Forward probe failed")
+            return repr(e)
+        return None
+
     def get_kv_connector_handshake_metadata(self) -> dict | None:
         """Get KV connector metadata from this worker if available."""
 
@@ -639,6 +916,24 @@ class HPUWorker(WorkerBase):
         except Exception:
             return None
 
+    def check_sleep_host_headroom(self, trim: bool = False) -> dict[str, Any]:
+        """Report host bytes this worker needs to move its model to CPU, and the host headroom.
+
+        Only reports; the engine process decides, because a worker that raises inside a
+        collective RPC leaves the other workers' replies queued in MultiprocExecutor.
+        ``trim`` first returns freed host memory to the OS, which costs a full ``gc.collect``.
+        """
+        model = None if self.model_sleeping or self.model_runner is None else getattr(self.model_runner, "model", None)
+        if trim:
+            _trim_host_python_allocator()
+        host_id = host_identity()
+        return {
+            "host": host_id.split("/", 1)[0],
+            "host_id": host_id,
+            "required_bytes": _device_resident_model_bytes(model) if model is not None else 0,
+            "headroom_bytes": host_memory_headroom_bytes(),
+        }
+
     def sleep(self, level: int = 1) -> None:
         """Put the worker into sleep mode to reduce memory usage. Unlike GPU workers that use custom
         memory allocators, HPU workers use a simpler approach of moving model to CPU and clearing KV cache.
@@ -659,16 +954,21 @@ class HPUWorker(WorkerBase):
         else:
             with HabanaMemoryProfiler() as m:
                 self.model_runner.model.to("cpu")
+                # Re-derive MoeMatmul.weight slices from the now-CPU params
+                _rebind_moe_expert_weights(self.model_runner.model)
                 gc.collect()
                 torch.hpu.synchronize()
             msg = f"Moving model to CPU for sleep mode took {m.get_summary_string()}"
             logger.info(msg)
             self.model_sleeping = True
 
-        # Handle KV cache - discard it
+        self._discard_kv_cache("sleep mode")
+
+    def _discard_kv_cache(self, purpose: str) -> None:
+        """Free the KV cache by dropping every reference to it; wake_up(tags=["kv_cache"]) allocates it again."""
         if self.kv_cache_sleeping:
-            logger.warning("KV cache has already been discarded by calling sleep method and it has not been "
-                           "reinitialized by calling wake up method yet, skipping discarding it again")
+            logger.warning("KV cache has already been discarded and it has not been reinitialized by calling "
+                           "wake up method yet, skipping discarding it again")
         elif self.kv_cache_config is None:
             logger.warning("KV cache has not been initialized yet, skipping discarding it")
         else:
@@ -680,9 +980,34 @@ class HPUWorker(WorkerBase):
                     forward_context[layer_name].kv_cache = None
                 gc.collect()
                 torch.hpu.synchronize()
-            msg = f"Discarding KV cache for sleep mode took {m.get_summary_string()}"
+            msg = f"Discarding KV cache for {purpose} took {m.get_summary_string()}"
             logger.info(msg)
             self.kv_cache_sleeping = True
+
+    def discard(self, tags: tuple[str, ...]) -> None:
+        """Free the device memory of the given tags without keeping its contents.
+
+        Used by ``release_kv_cache_memory()``. Only ``"kv_cache"`` is supported; the weights stay on the device
+        and ``wake_up(tags=["kv_cache"])`` allocates the cache again.
+
+        Args:
+            tags: Memory tags to discard.
+
+        Raises:
+            RuntimeError: For another tag, in lazy mode with HPU graphs, or with a KV connector.
+        """
+        unsupported = sorted(set(tags) - {"kv_cache"})
+        if unsupported:
+            raise RuntimeError(f"Selective discard on HPU supports only the 'kv_cache' tag, got {unsupported}.")
+        if htorch.utils.internal.is_lazy() and not self.model_config.enforce_eager:
+            raise RuntimeError("Discarding the KV cache on HPU is supported only in torch.compile mode "
+                               "or with enforce_eager.")
+        # HPU frees by dropping references, so a connector would keep the old tensors alive and register the
+        # reallocated cache a second time on wake-up.
+        if has_kv_transfer_group():
+            raise RuntimeError("Discarding the KV cache on HPU is not supported with a KV connector.")
+        if "kv_cache" in tags:
+            self._discard_kv_cache("release_kv_cache_memory")
 
     def wake_up(self, tags: list[str] | None = None) -> None:
         """Wake up the worker from sleep mode.
@@ -691,6 +1016,11 @@ class HPUWorker(WorkerBase):
         Args:
             tags: Optional list of tags (kept for interface compatibility)
         """
+        # The executor marks a tag sleeping even when discard() refused it (lazy mode, for one), and only a wake-up
+        # clears the tag. Nothing is asleep then, so do not refuse it.
+        if not (self.model_sleeping or self.kv_cache_sleeping):
+            logger.warning("Neither the model nor the KV cache is in a sleep mode, skipping the wake up")
+            return
         assert not htorch.utils.internal.is_lazy(
         ) or self.model_config.enforce_eager, "Sleep mode is supported only for torch.compile mode"
 
@@ -707,6 +1037,9 @@ class HPUWorker(WorkerBase):
             else:
                 with HabanaMemoryProfiler() as m:
                     self.model_runner.model.to(self.vllm_config.device_config.device)
+                    # Re-derive MoeMatmul.weight slices from the now-moved
+                    # parent FusedMoE registered params (w13_weight/w2_weight).
+                    _rebind_moe_expert_weights(self.model_runner.model)
                     gc.collect()
                     torch.hpu.synchronize()
                 msg = f"Waking up model, moving it back to HPU took {m.get_summary_string()}"
@@ -723,7 +1056,9 @@ class HPUWorker(WorkerBase):
                 with HabanaMemoryProfiler() as m:
                     self.model_runner.initialize_kv_cache(self.kv_cache_config)
                     self.model_runner.defragmenter = OnlineDefragmenter(self.model_runner.kv_caches,
-                                                                        self.model_runner.block_size)
+                                                                        self.model_runner.block_size,
+                                                                        hybrid=self.model_runner.is_kimi_k3
+                                                                        and self.model_runner.num_mamba_like_layers > 0)
                     gc.collect()
                     torch.hpu.synchronize()
                 msg = f"Waking up KV cache, reinitializing it took {m.get_summary_string()}"

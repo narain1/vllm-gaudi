@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import pytest
 import torch
 import habana_frameworks.torch as htorch
+from types import SimpleNamespace
 from utils import get_data_path, create_row_parallel_linear, create_fused_moe
 from unittest.mock import MagicMock
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import CompressedTensorsConfig
@@ -11,6 +13,11 @@ from vllm_gaudi.ops.hpu_compressed_tensors import (HPUCompressedTensorsLinearMet
                                                    HPUCompressedTensorsW8A8Int8_BF16Fallback,
                                                    HPUCompressedTensorsW8A8Fp8MoEMethod)
 from vllm_gaudi.utils import HPUCompileConfig
+import vllm_gaudi.extension.ops as hpu_ext_ops
+import vllm_gaudi.ops.hpu_compressed_tensors as hpu_ct
+from vllm_gaudi.extension.ops import int4_moe_native_available, rebias_uint4b8_to_int4_
+from vllm.model_executor.layers.quantization.utils.quant_utils import pack_quantized_values_into_int32
+from vllm.scalar_type import scalar_types
 from vllm.forward_context import ForwardContext, override_forward_context
 from safetensors import safe_open
 
@@ -313,15 +320,16 @@ def test_compressed_tensors_linear_method_wna16(default_vllm_config: None, dist_
     torch.testing.assert_close(ref_output, out, atol=1e-3, rtol=1e-3)
 
 
-def test_compressed_tensors_wna16_moe_method(default_vllm_config: None, dist_init):
-    config = {
+def _wna16_moe_quant_config(actorder=None):
+    """compressed-tensors config of a symmetric, group-128 w4a16 MoE checkpoint."""
+    return CompressedTensorsConfig.from_config({
         'config_groups': {
             'group_0': {
                 'input_activations': None,
                 'output_activations': None,
                 'targets': ['Linear'],
                 'weights': {
-                    'actorder': 'weight',
+                    'actorder': actorder,
                     'block_structure': None,
                     'dynamic': False,
                     'group_size': 128,
@@ -340,63 +348,414 @@ def test_compressed_tensors_wna16_moe_method(default_vllm_config: None, dist_ini
         'kv_cache_scheme': None,
         'quant_method': 'compressed-tensors',
         'quantization_status': 'compressed'
-    }
-    oot_quant_config = CompressedTensorsConfig.from_config(config)
+    })
 
-    # Prepare FusedMoE layer with oot HPUCompressedTensorsWNA16MoEMethod
-    oot_op = create_fused_moe(oot_quant_config).to("hpu")
-    assert isinstance(oot_op.routed_experts.quant_method, HPUCompressedTensorsWNA16MoEMethod)
 
+def _load_moe_wna16_reference_weights(experts):
     # Weights were extracted from first FusedMoE layer of RedHatAI/Qwen3-30B-A3B-quantized.w4a16
     # (with adjusted shapes, to make tensors smaller)
     with safe_open(get_data_path("data/compressed_tensors/moe_wna16.safetensors"), framework="pt", device="hpu") as f:
         w2_weight_packed = f.get_tensor("w2_weight_packed")
         w2_weight_packed = torch.swapaxes(w2_weight_packed, 0, 1).repeat(128, 1, 1)
-        oot_op.routed_experts.w2_weight_packed.copy_(w2_weight_packed)
+        experts.w2_weight_packed.copy_(w2_weight_packed)
 
         w13_weight_packed = f.get_tensor("w13_weight_packed")
         w13_weight_packed = torch.swapaxes(w13_weight_packed, 0, 1).repeat(128, 1, 1)
-        oot_op.routed_experts.w13_weight_packed.copy_(w13_weight_packed)
+        experts.w13_weight_packed.copy_(w13_weight_packed)
 
         w2_weight_scale = f.get_tensor("w2_weight_scale")
         w2_weight_scale = torch.swapaxes(w2_weight_scale, 0, 1).repeat(128, 1, 1)
-        oot_op.routed_experts.w2_weight_scale.copy_(w2_weight_scale)
+        experts.w2_weight_scale.copy_(w2_weight_scale)
 
         w13_weight_scale = f.get_tensor("w13_weight_scale")
         w13_weight_scale = torch.swapaxes(w13_weight_scale, 0, 1).repeat(128, 1, 1)
-        oot_op.routed_experts.w13_weight_scale.copy_(w13_weight_scale)
+        experts.w13_weight_scale.copy_(w13_weight_scale)
 
         w2_weight_shape = torch.tensor([512, 256], dtype=torch.bfloat16, device="hpu")
-        oot_op.routed_experts.w2_weight_shape.copy_(w2_weight_shape.repeat(128, 1))
+        experts.w2_weight_shape.copy_(w2_weight_shape.repeat(128, 1))
 
         w13_weight_shape = torch.tensor([256, 512], dtype=torch.bfloat16, device="hpu")
-        oot_op.routed_experts.w13_weight_shape.copy_(w13_weight_shape.repeat(128, 1))
+        experts.w13_weight_shape.copy_(w13_weight_shape.repeat(128, 1))
 
-    oot_op.routed_experts.quant_method.process_weights_after_loading(oot_op.routed_experts)
 
-    if not htorch.utils.internal.is_lazy():
-        compile_config = HPUCompileConfig()
-        oot_op = torch.compile(oot_op, **compile_config.get_compile_args())
-
-    # Input and expected output
+def _load_moe_wna16_reference_io():
     # Output tensor holds data that was returned by cuda impl of CompressedTensorsWNA16MarlinMoEMethod for given input
     # (CompressedTensorsWNA16MarlinMoEMethod was triggered offline with the same input as below to get the ref_output)
     with safe_open(get_data_path("data/compressed_tensors/moe_wna16.safetensors"), framework="pt", device="hpu") as f:
-        hidden_states = f.get_tensor("hidden_states")
-        router_logits = f.get_tensor("router_logits")
-        ref_output = f.get_tensor("ref_output")
+        return f.get_tensor("hidden_states"), f.get_tensor("router_logits"), f.get_tensor("ref_output")
 
-    # Execute layer
+
+def _run_fused_moe(oot_op, hidden_states, router_logits):
+    if not htorch.utils.internal.is_lazy():
+        compile_config = HPUCompileConfig()
+        oot_op = torch.compile(oot_op, **compile_config.get_compile_args())
     ctx = ForwardContext(
         no_compile_layers={oot_op.layer_name: oot_op},
         attn_metadata={},
         slot_mapping={},
     )
     with override_forward_context(ctx):
-        out = oot_op.forward(hidden_states, router_logits)
+        return oot_op.forward(hidden_states, router_logits)
+
+
+def _dequant_uint4b8(codes, scales, group_size):
+    """[E, out, in] uint4b8 codes (value + 8) and [E, out, in / group] scales -> float32 weights."""
+    return (codes.float() - 8) * scales.float().repeat_interleave(group_size, dim=-1)
+
+
+def test_compressed_tensors_wna16_moe_method(default_vllm_config: None, dist_init):
+    # Prepare FusedMoE layer with oot HPUCompressedTensorsWNA16MoEMethod
+    oot_op = create_fused_moe(_wna16_moe_quant_config(actorder='weight')).to("hpu")
+    assert isinstance(oot_op.routed_experts.quant_method, HPUCompressedTensorsWNA16MoEMethod)
+
+    _load_moe_wna16_reference_weights(oot_op.routed_experts)
+    oot_op.routed_experts.quant_method.process_weights_after_loading(oot_op.routed_experts)
+
+    hidden_states, router_logits, ref_output = _load_moe_wna16_reference_io()
+    out = _run_fused_moe(oot_op, hidden_states, router_logits)
 
     # Check correctness
     torch.testing.assert_close(ref_output, out, atol=1e-4, rtol=1e-4)
+
+
+def test_compressed_tensors_wna16_moe_method_native_int4(default_vllm_config: None, dist_init, monkeypatch):
+    """The native int4 kernel reproduces the dequant-path reference, and the dequant path then refuses to run."""
+    if not int4_moe_native_available():
+        pytest.skip("this Habana PyTorch bridge has no mixture_of_experts.int4_fused_weights")
+    monkeypatch.setattr(hpu_ct, "get_config", lambda: SimpleNamespace(wna16_native_int4_moe=True))
+
+    oot_op = create_fused_moe(_wna16_moe_quant_config(actorder='weight')).to("hpu")
+    experts = oot_op.routed_experts
+    _load_moe_wna16_reference_weights(experts)
+    experts.quant_method.process_weights_after_loading(experts)
+    assert experts.moe_op.native_int4
+    assert experts.moe_op.codes_signed
+
+    hidden_states, router_logits, ref_output = _load_moe_wna16_reference_io()
+    out = _run_fused_moe(oot_op, hidden_states, router_logits)
+    # Same tolerance as the dequant path (measured max abs diff 3e-5).
+    torch.testing.assert_close(ref_output, out, atol=1e-4, rtol=1e-4)
+
+    # The codes are signed nibbles now: convert_from_uint4 would decode them wrongly.
+    experts.moe_op.native_int4 = False
+    topk_ids = torch.zeros(hidden_states.shape[0], 8, dtype=torch.int64, device="hpu")
+    topk_weights = torch.full((hidden_states.shape[0], 8), 1 / 8, dtype=torch.bfloat16, device="hpu")
+    with pytest.raises(RuntimeError, match="rebiased"):
+        experts.moe_op(hidden_states, topk_ids, topk_weights, permuted_weights=False, activation="silu")
+
+
+def _run_load_model_with_drafter(drafter_model, monkeypatch):
+    """Run the real HPUModelRunner.load_model on a stub runner; return its drafter's model.
+
+    No INC, load device "cpu". get_model returns an empty target, the drafter's
+    load_model installs drafter_model as built on the host, and the
+    model-specific patches and the HPU graph wrapping are stubbed out, so only
+    load_model's own drafter branch moves drafter_model to HPU.
+    """
+    import vllm_gaudi.v1.worker.hpu_model_runner as hpu_runner
+
+    target = torch.nn.Module()
+    target.model = torch.nn.Module()
+
+    class _Drafter:
+
+        def load_model(self, target_model):
+            assert target_model is target.model
+            self.model = drafter_model
+
+    monkeypatch.setattr(hpu_runner, "get_model", lambda **kwargs: target)
+    monkeypatch.setattr(hpu_runner, "apply_model_specific_patches", lambda model_runner: None)
+    monkeypatch.setattr(hpu_runner, "_maybe_wrap_in_hpu_graph", lambda model, **kwargs: model)
+    runner = MagicMock(spec=hpu_runner.HPUModelRunner)
+    runner._is_quant_with_inc.return_value = False
+    runner.model_config = SimpleNamespace(model="stub-target", quantization=None)
+    runner.vllm_config = SimpleNamespace(load_config=SimpleNamespace(device="cpu"))
+    runner.lora_config = None
+    runner.is_pooling_model = False
+    runner.use_aux_hidden_state_outputs = False
+    runner.drafter = _Drafter()
+    hpu_runner.HPUModelRunner.load_model(runner)
+    return runner.drafter.model
+
+
+@pytest.mark.parametrize("runner_path", ["inc", "drafter"])
+@pytest.mark.parametrize("native_int4", [False, True], ids=["dequant", "native_int4"])
+def test_compressed_tensors_wna16_moe_method_cpu_first_migration(default_vllm_config: None, dist_init, monkeypatch,
+                                                                 native_int4, runner_path):
+    """A CPU-first (or INC) load keeps a single device copy of the WNA16 expert weights.
+
+    Processes the weights on the host, then moves the layer to HPU the way the
+    model runner does: on the INC path by replaying model.to("hpu"),
+    _rebind_moe_expert_weights and the _move_remaining_tensors_to_device sweep,
+    as the drafter through the real HPUModelRunner.load_model, whose drafter
+    branch has no sweep. Every per-expert view, zero point and _cached_int4
+    entry must alias the moved Parameters (one storage each) instead of being
+    copied to the device separately or left on the host, and the layer must
+    still reproduce the reference output.
+    """
+    from vllm_gaudi.v1.worker.hpu_model_runner import (_model_has_moe_experts, _move_remaining_tensors_to_device,
+                                                       _rebind_moe_expert_weights)
+    if native_int4 and not int4_moe_native_available():
+        pytest.skip("this Habana PyTorch bridge has no mixture_of_experts.int4_fused_weights")
+    monkeypatch.setattr(hpu_ct, "get_config", lambda: SimpleNamespace(wna16_native_int4_moe=native_int4))
+
+    def storage(t):
+        try:
+            return t.untyped_storage().data_ptr()
+        except Exception:
+            return t.data_ptr()
+
+    oot_op = create_fused_moe(_wna16_moe_quant_config(actorder='weight'))  # stays on the host
+    experts = oot_op.routed_experts
+    _load_moe_wna16_reference_weights(experts)
+    experts.quant_method.process_weights_after_loading(experts)
+    assert experts.w13_weight_packed.device.type == "cpu"
+    assert experts.moe_op.native_int4 is native_int4
+    assert _model_has_moe_experts(oot_op)
+
+    if runner_path == "inc":
+        oot_op = oot_op.to("hpu")
+        _rebind_moe_expert_weights(oot_op)
+        _move_remaining_tensors_to_device(oot_op, "hpu")
+    else:
+        assert _run_load_model_with_drafter(oot_op, monkeypatch) is oot_op
+
+    op = experts.moe_op
+    for weights, packed, scale, zero_point in ((op.w13_list, experts.w13_weight_packed, experts.w13_weight_scale,
+                                                experts.w13_zero_point),
+                                               (op.w2_list, experts.w2_weight_packed, experts.w2_weight_scale,
+                                                experts.w2_zero_point)):
+        assert packed.device.type == "hpu"
+        for m in weights:
+            assert storage(m.weight_packed) == storage(packed)
+            assert storage(m.weight_scale) == storage(scale)
+            assert storage(m.zero_point) == storage(zero_point)
+    if native_int4:
+        w13_p, w2_p, w13_s, w2_s = op._cached_int4
+        assert {storage(t) for t in w13_p} == {storage(experts.w13_weight_packed)}
+        assert {storage(t) for t in w2_p} == {storage(experts.w2_weight_packed)}
+        assert {storage(t) for t in w13_s} == {storage(experts.w13_weight_scale)}
+        assert {storage(t) for t in w2_s} == {storage(experts.w2_weight_scale)}
+
+    hidden_states, router_logits, ref_output = _load_moe_wna16_reference_io()
+    out = _run_fused_moe(oot_op, hidden_states, router_logits)
+    torch.testing.assert_close(ref_output, out, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("device", ["cpu", "hpu"])
+def test_wna16_rebias_uint4b8_to_int4(device):
+    """uint4b8 codes (value + 8) become the two's-complement nibbles int4_fused_weights reads.
+
+    Runs on both devices the load can rebias on (a CPU-first load does it on the host).
+    """
+    values = torch.arange(-8, 8, dtype=torch.int32).repeat(2, 1)  # every int4 value
+    packed = pack_quantized_values_into_int32(values + 8, scalar_types.uint4b8, packed_dim=1).to(device)
+    original = packed.clone()
+
+    rebias_uint4b8_to_int4_(packed)
+    codes = packed.cpu()
+    nibbles = torch.stack([(codes >> (4 * i)) & 0xF for i in range(8)], dim=-1).reshape(values.shape)
+    torch.testing.assert_close(torch.where(nibbles >= 8, nibbles - 16, nibbles), values)
+
+    rebias_uint4b8_to_int4_(packed)  # self-inverse
+    torch.testing.assert_close(packed, original)
+
+
+def test_int4_moe_schema_miss_is_not_cached(monkeypatch):
+    """A failed int4_fused_weights lookup is retried, so an early probe cannot disable the native path for good."""
+    monkeypatch.setattr(hpu_ext_ops, "_CACHED_INT4_MOE_SCHEMA", None)
+    monkeypatch.setattr(torch.ops.hpu, "mixture_of_experts", SimpleNamespace())  # overload not registered yet
+    assert not hpu_ext_ops.int4_moe_native_available()
+
+    schema = SimpleNamespace(arguments=[SimpleNamespace(name="is_gated")])
+    monkeypatch.setattr(torch.ops.hpu, "mixture_of_experts",
+                        SimpleNamespace(int4_fused_weights=SimpleNamespace(_schema=schema)))
+    assert hpu_ext_ops.int4_moe_native_available()
+    assert hpu_ext_ops.int4_moe_supports_non_gated()
+
+
+@pytest.mark.parametrize("reason", ["g_idx", "w8a16", "no_overload"])
+def test_compressed_tensors_wna16_moe_method_native_int4_refusals(default_vllm_config: None, dist_init, monkeypatch,
+                                                                  reason):
+    """Checkpoints the int4 kernel cannot run fall back to the dequant path with their codes untouched."""
+    monkeypatch.setattr(hpu_ct, "get_config", lambda: SimpleNamespace(wna16_native_int4_moe=True))
+    if reason == "no_overload":
+        monkeypatch.setattr(hpu_ext_ops, "int4_moe_native_available", lambda: False)
+
+    oot_op = create_fused_moe(_wna16_moe_quant_config()).to("hpu")
+    experts = oot_op.routed_experts
+    if reason == "g_idx":
+        # vLLM's config parser now rejects actorder="group" checkpoints, so set it on
+        # the method to exercise the op's own guard (process attaches the g_idx).
+        experts.quant_method.actorder = "group"
+    elif reason == "w8a16":
+        # Only the bit width matters for this decision; the 4-bit layer keeps the shapes simple.
+        experts.quant_method.num_bits = 8
+    for param in (experts.w13_weight_packed, experts.w2_weight_packed):
+        param.data.copy_(torch.randint(-2**31, 2**31 - 1, param.shape, dtype=torch.int32))
+    expected_w13 = experts.quant_method.gptq_hpu_moe_repack(experts.w13_weight_packed)
+
+    experts.quant_method.process_weights_after_loading(experts)
+
+    assert not experts.moe_op.native_int4
+    assert not experts.moe_op.codes_signed
+    torch.testing.assert_close(experts.w13_weight_packed.data, expected_w13)  # not rebiased
+
+
+@pytest.mark.parametrize("native_int4", [False, True], ids=["dequant", "native_int4"])
+def test_compressed_tensors_wna16_moe_method_non_gated_matches_dense_reference(default_vllm_config: None, dist_init,
+                                                                               monkeypatch, native_int4):
+    """Squared-ReLU (non-gated) experts on the real kernels against y = sum_k p_k * W2 relu(W1 x)^2.
+
+    The dequant path and a gated-only int4 kernel run the w1 -> w3 mirror; an int4
+    kernel with is_gated runs non-gated directly. All must match the dense reference.
+    """
+    if native_int4 and not int4_moe_native_available():
+        pytest.skip("this Habana PyTorch bridge has no mixture_of_experts.int4_fused_weights")
+    monkeypatch.setattr(hpu_ct, "get_config", lambda: SimpleNamespace(wna16_native_int4_moe=native_int4))
+    torch.manual_seed(0)
+    num_experts, hidden, intermediate, group, top_k = 128, 512, 256, 128, 8  # create_fused_moe sizes
+
+    # Non-gated experts have no up projection; use the checkpoint names nemotron_h passes.
+    oot_op = create_fused_moe(_wna16_moe_quant_config(),
+                              activation="relu2_no_mul",
+                              ckpt_names=("up_proj", "down_proj", None)).to("hpu")
+    experts = oot_op.routed_experts
+    up_codes = torch.randint(0, 16, (num_experts, intermediate, hidden), dtype=torch.int32)
+    down_codes = torch.randint(0, 16, (num_experts, hidden, intermediate), dtype=torch.int32)
+    up_scales = (torch.rand(num_experts, intermediate, hidden // group) * 0.01 + 0.005).to(torch.bfloat16)
+    down_scales = (torch.rand(num_experts, hidden, intermediate // group) * 0.01 + 0.005).to(torch.bfloat16)
+    # Checkpoint layout, packed along the input dim. For non-gated experts the
+    # loader fills only the first I rows of w13.
+    experts.w13_weight_packed.data[:, :intermediate].copy_(
+        pack_quantized_values_into_int32(up_codes, scalar_types.uint4b8, packed_dim=2))
+    experts.w13_weight_scale.data[:, :intermediate].copy_(up_scales)
+    experts.w2_weight_packed.data.copy_(pack_quantized_values_into_int32(down_codes, scalar_types.uint4b8,
+                                                                         packed_dim=2))
+    experts.w2_weight_scale.data.copy_(down_scales)
+    experts.quant_method.process_weights_after_loading(experts)
+    assert experts.moe_op.native_int4 is native_int4
+
+    hidden_states = torch.randn(4, hidden, dtype=torch.bfloat16)
+    router_logits = torch.randn(4, num_experts, dtype=torch.bfloat16)
+    out = _run_fused_moe(oot_op, hidden_states.to("hpu"), router_logits.to("hpu")).float().cpu()
+
+    w1 = _dequant_uint4b8(up_codes, up_scales, group)
+    w2 = _dequant_uint4b8(down_codes, down_scales, group)
+    topk_p, topk_ids = torch.softmax(router_logits.float(), dim=-1).topk(top_k, dim=-1)
+    topk_p = topk_p / topk_p.sum(dim=-1, keepdim=True)
+    x = hidden_states.float()
+    ref = torch.zeros_like(x)
+    for t in range(x.shape[0]):
+        for p, e in zip(topk_p[t], topk_ids[t]):
+            ref[t] += p * (w2[e] @ torch.relu(w1[e] @ x[t]).square())
+    rel_err = ((out - ref).norm() / ref.norm()).item()
+    assert rel_err < 2e-2, f"relative error vs the dense reference: {rel_err:.4f}"
+
+
+@pytest.mark.parametrize("bridge_has_is_gated", [True, False], ids=["native_non_gated", "mirrored"])
+def test_compressed_tensors_wna16_moe_method_non_gated(default_vllm_config: None, dist_init, monkeypatch,
+                                                       bridge_has_is_gated):
+    """Non-gated (squared-ReLU) experts on the native int4 WNA16 MoE path.
+
+    With a bridge whose int4_fused_weights takes is_gated, w13 holds only the
+    I-wide up-projection and the kernel gets is_gated=False with the real
+    activation. Without it, w1 is mirrored into a 2I-wide w13 and the gated
+    kernel runs relu, which equals relu2 there. The kernel is replaced by a
+    recorder, so this checks the plumbing and calling convention on any bridge.
+    """
+    monkeypatch.setattr(hpu_ext_ops, "int4_moe_native_available", lambda: True)
+    monkeypatch.setattr(hpu_ct, "int4_moe_supports_non_gated", lambda: bridge_has_is_gated)
+    monkeypatch.setattr(hpu_ct, "get_config", lambda: SimpleNamespace(wna16_native_int4_moe=True))
+    # The assertions below expect one kernel call over all experts. The op fixes
+    # its slicing when process_weights_after_loading builds it, so pin it here
+    # instead of inheriting MAX_EXPERTS_PER_SLICE from the environment.
+    monkeypatch.setattr(hpu_ext_ops, "MAX_EXPERTS_PER_SLICE", -1)
+
+    # Non-gated experts have no up projection; use the checkpoint names nemotron_h passes.
+    oot_op = create_fused_moe(_wna16_moe_quant_config(),
+                              activation="relu2_no_mul",
+                              ckpt_names=("up_proj", "down_proj", None)).to("hpu")
+    experts = oot_op.routed_experts
+    assert isinstance(experts.quant_method, HPUCompressedTensorsWNA16MoEMethod)
+
+    num_experts, intermediate = 128, 256  # create_fused_moe sizes
+    w13_rows = intermediate if bridge_has_is_gated else 2 * intermediate
+    assert experts.w13_weight_packed.shape[1] == w13_rows
+    assert experts.w13_weight_scale.shape[1] == w13_rows
+
+    # Fill only the up-projection, as vLLM's loader does for a non-gated checkpoint.
+    packed_cols = experts.w13_weight_packed.shape[2]
+    experts.w13_weight_packed.data[:, :intermediate].copy_(
+        torch.randint(-2**31, 2**31 - 1, (num_experts, intermediate, packed_cols), dtype=torch.int32))
+    experts.w13_weight_scale.data[:, :intermediate].fill_(0.01)
+    experts.w2_weight_packed.data.zero_()
+    experts.w2_weight_scale.data.fill_(0.01)
+    experts.quant_method.process_weights_after_loading(experts)
+
+    assert experts.moe_op.native_int4
+    assert experts.moe_op.is_gated is not bridge_has_is_gated
+    # Repacked w13 is [experts, hidden, rows / 8].
+    assert experts.w13_weight_packed.shape[2] == w13_rows // 8
+    if not bridge_has_is_gated:
+        half = intermediate // 8
+        torch.testing.assert_close(experts.w13_weight_packed[:, :, half:], experts.w13_weight_packed[:, :, :half])
+
+    calls = []
+
+    class _RecordingMoeOps:
+
+        @staticmethod
+        def int4_fused_weights(**kwargs):
+            calls.append(kwargs)
+            return torch.zeros_like(kwargs["hidden_states"])
+
+    monkeypatch.setattr(torch.ops.hpu, "mixture_of_experts", _RecordingMoeOps)
+    hidden_states = torch.randn(4, 512, dtype=torch.bfloat16, device="hpu")
+    router_logits = torch.randn(4, num_experts, dtype=torch.bfloat16, device="hpu")
+    experts.quant_method.apply_monolithic(experts, hidden_states, router_logits)
+
+    assert len(calls) == 1
+    call = calls[0]
+    assert len(call["w12"]) == len(call["w3"]) == len(call["d_scale_w12"]) == len(call["d_scale_w3"]) == num_experts
+    assert call["w12"][0].shape[1] == w13_rows // 8
+    # Signed nibbles after the load-time rebias, and no zero point for symmetric int4.
+    assert call["is_signed"] is True
+    assert call["zero_point_w12"] is None and call["zero_point_w3"] is None
+    assert call["permuted_weights"] is False
+    assert (call["experts_min"], call["experts_max"]) == (0, num_experts - 1)
+    if bridge_has_is_gated:
+        assert call["is_gated"] is False
+        assert call["activation"] == "relu2"
+    else:
+        # Older bridges reject an unknown is_gated keyword, so it must be absent.
+        assert "is_gated" not in call
+        assert call["activation"] == "relu"
+
+
+@pytest.mark.parametrize("activation", ["silu_no_mul", "gelu_no_mul", "gelu_tanh_no_mul"])
+def test_compressed_tensors_wna16_moe_method_non_gated_unsupported_activation(default_vllm_config: None, dist_init,
+                                                                              monkeypatch, activation):
+    """A non-gated activation the native int4 kernel isn't validated for is refused at load, even with is_gated.
+
+    The layer must not take the native non-gated path (I-wide w13, activation
+    passed to the kernel unchecked) but the mirror layout, whose fix-up raises
+    because the gated kernels cannot express the activation either.
+    """
+    monkeypatch.setattr(hpu_ext_ops, "int4_moe_native_available", lambda: True)
+    monkeypatch.setattr(hpu_ct, "int4_moe_supports_non_gated", lambda: True)
+    monkeypatch.setattr(hpu_ct, "get_config", lambda: SimpleNamespace(wna16_native_int4_moe=True))
+
+    oot_op = create_fused_moe(_wna16_moe_quant_config(),
+                              activation=activation,
+                              ckpt_names=("up_proj", "down_proj", None))
+    experts = oot_op.routed_experts
+    assert isinstance(experts.quant_method, HPUCompressedTensorsWNA16MoEMethod)
+    assert not experts.hpu_wna16_native_non_gated
+    assert experts.w13_weight_packed.shape[1] == 2 * 256  # mirror layout, 2 * create_fused_moe's intermediate size
+
+    with pytest.raises(NotImplementedError, match=f"'{activation}' is not supported"):
+        experts.quant_method.process_weights_after_loading(experts)
 
 
 def test_compressed_tensors_linear_method_w8a8int8_bf16fallback_static_per_channel(default_vllm_config: None,
@@ -454,8 +813,11 @@ def test_compressed_tensors_linear_method_w8a8int8_bf16fallback_static_per_chann
     with safe_open(get_data_path("data/compressed_tensors/linear_w8a8int8_bf16fallback_static_per_channel.safetensors"),
                    framework="pt",
                    device="hpu") as f:
-        oot_op.weight.copy_(f.get_tensor("weight"))
-        oot_op.weight_scale.copy_(f.get_tensor("weight_scale"))
+        # Load through the real weight_loader (not param.copy_()) so the full
+        # served-model path is exercised. See issue #1612: the INT8 scheme must
+        # not wrap this loader with the FP8-only gaudi_weight_wrapper.
+        oot_op.weight.weight_loader(oot_op.weight, f.get_tensor("weight"))
+        oot_op.weight_scale.weight_loader(oot_op.weight_scale, f.get_tensor("weight_scale"))
         input = f.get_tensor("input")
         ref_output = f.get_tensor("ref_output")
 
@@ -464,6 +826,70 @@ def test_compressed_tensors_linear_method_w8a8int8_bf16fallback_static_per_chann
     sut_output = oot_op(input)
 
     torch.testing.assert_close(ref_output, sut_output.float(), atol=1e-3, rtol=1e-3)
+
+
+def test_compressed_tensors_w8a8int8_weight_loader_does_not_corrupt_int8(default_vllm_config: None, dist_init):
+    """Regression test for #1612.
+
+    Load INT8 weights and their fp32 scales through the *real* `weight_loader`
+    stored on each parameter (the path a served model actually takes), not via
+    `param.copy_()`. On Gaudi2 the INT8 scheme used to wrap that loader with the
+    FP8-only `gaudi_weight_wrapper`, which doubled every non-fp8 tensor (INT8
+    weight overflowed +/-127, fp32 scale scaled by 2x) -> garbage output.
+
+    Prior unit tests missed this because they copied straight into the params,
+    bypassing the wrapper entirely.
+    """
+    config = {
+        "config_groups": {
+            "group_0": {
+                "input_activations": {
+                    "dynamic": True,
+                    "num_bits": 8,
+                    "strategy": "token",
+                    "symmetric": True,
+                    "type": "int"
+                },
+                "output_activations": None,
+                "targets": ["Linear"],
+                "weights": {
+                    "dynamic": False,
+                    "num_bits": 8,
+                    "observer": "mse",
+                    "strategy": "channel",
+                    "symmetric": True,
+                    "type": "int"
+                }
+            }
+        },
+        "format": "int-quantized",
+        "ignore": ["lm_head"],
+        "kv_cache_scheme": None,
+        "quant_method": "compressed-tensors",
+        "quantization_status": "compressed"
+    }
+
+    oot_quant_config = CompressedTensorsConfig.from_config(config)
+    oot_op = create_row_parallel_linear(input_size=128, output_size=64, quant_config=oot_quant_config).to("hpu")
+    assert isinstance(oot_op.scheme, HPUCompressedTensorsW8A8Int8_BF16Fallback)
+
+    # Deliberately include a near-int8-max value: if the loader doubles the
+    # weight it overflows int8 and wraps around, which torch.int8.copy_ would
+    # also clamp -> the corruption is unmistakable.
+    src_weight = torch.zeros(64, 128, dtype=torch.int8)
+    src_weight.fill_(3)
+    src_weight[0, 0] = 100  # 100 * 2 = 200 overflows int8 (max 127)
+    src_weight[1, 1] = -100
+    src_weight = src_weight.to("hpu")
+    src_scale = torch.full((64, 1), 0.02093, dtype=torch.float32, device="hpu")
+
+    # Drive the real loader bound to each param.
+    oot_op.weight.weight_loader(oot_op.weight, src_weight)
+    oot_op.weight_scale.weight_loader(oot_op.weight_scale, src_scale)
+
+    # The loader must not mutate INT8 weights or fp32 scales.
+    torch.testing.assert_close(oot_op.weight.data.cpu(), src_weight.cpu())
+    torch.testing.assert_close(oot_op.weight_scale.data.cpu(), src_scale.cpu())
 
 
 def test_compressed_tensors_linear_method_w8a8fp8_block(default_vllm_config: None, dist_init):

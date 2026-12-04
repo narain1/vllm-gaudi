@@ -396,6 +396,13 @@ if __name__ == "__main__":
                         type=float,
                         default=0.0,
                         help="Assert that the acceptance rate is at least this value.")
+    parser.add_argument("--assert_drafts",
+                        action="store_true",
+                        help="Assert that every speculative task proposed drafts (for runs with no threshold).")
+    parser.add_argument("--assert_misses_not_drafted",
+                        action="store_true",
+                        help="With one speculative token: assert that steps without a draft (an ngram miss) count no "
+                        "draft token, so there are fewer draft tokens than drafts.")
     parser.add_argument("--do_profile", action="store_true", help="Enable profiling during generation.")
     parser.add_argument("--accuracy_rate",
                         type=float,
@@ -530,7 +537,9 @@ if __name__ == "__main__":
             print(f"acc_rate: {proc['result']['acc_rate']}")
             print(f"num_draft_tokens: {proc['result']['num_draft_tokens']}")
             print(f"num_drafts: {proc['result']['num_drafts']}")
-            if prompts:
+            if 'error' in proc['result']:
+                print(f"error: {proc['result']['error']}")
+            elif prompts:
                 for prompt, text in zip(prompts, proc['result']['ret_spec']):
                     print("---")
                     print(f"Prompt: {prompt}")
@@ -545,4 +554,16 @@ if __name__ == "__main__":
                 assert proc['result']['acc_rate'] >= args.assert_accept_rate, \
                     f"Acceptance rate {proc['result']['acc_rate']} is lower" \
                     f"than the threshold {args.assert_accept_rate}"
+            if args.assert_misses_not_drafted and 'spec' in key and 'error' not in proc['result']:
+                assert args.num_spec_tokens == 1, "--assert_misses_not_drafted needs --num_spec_tokens 1"
+                # A miss is scheduled as a -1 slot; counting it made every draft at least one draft token.
+                assert proc['result']['num_draft_tokens'] < proc['result']['num_drafts'], \
+                    f"Task {key} counted {proc['result']['num_draft_tokens']} draft tokens for " \
+                    f"{proc['result']['num_drafts']} drafts: steps without a draft were counted"
+            if args.assert_drafts and 'spec' in key and 'error' not in proc['result']:
+                assert proc['result']['num_drafts'] > 0, f"Task {key} ran without proposing any drafts"
+        # A task that raised must fail the run even without a threshold (the random-weight smoke runs).
+        failed = [key for key, proc in task_queue.items() if 'error' in proc['result']]
+        if failed:
+            raise SystemExit(f"Spec decode task(s) failed: {', '.join(failed)}")
         logging.info("Benchmark finished.")

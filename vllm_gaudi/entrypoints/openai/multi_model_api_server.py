@@ -20,18 +20,21 @@ from pydantic import BaseModel, Field
 import vllm.envs as envs
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.engine.protocol import EngineClient
-from vllm.entrypoints.chat_utils import load_chat_template
-from vllm.entrypoints.launcher import serve_http
+from vllm.renderers.chat_utils import load_chat_template
+from vllm.entrypoints.launchers.launcher import serve_http
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.entrypoints.openai.api_server import build_app, setup_server
-from vllm.entrypoints.openai.cli_args import make_arg_parser, validate_parsed_serve_args
+from vllm.entrypoints.common.cli_args import (make_arg_parser, resolve_default_chat_template_kwargs,
+                                              validate_parsed_serve_args)
+from vllm.entrypoints.common.startup import cli_env_setup
+from vllm.entrypoints.mcp.tool_server import init_tool_server
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
-from vllm.entrypoints.serve.utils.server_utils import get_uvicorn_log_config
+from vllm.entrypoints.launchers.utils.server_utils import get_uvicorn_log_config
 from vllm.entrypoints.scale_out.render.serving import ServingRender
 from vllm.entrypoints.serve.tokenize.serving import ServingTokenization
 from vllm.renderers.online_renderer import OnlineRenderer
-from vllm.entrypoints.serve.utils.api_utils import cli_env_setup, process_lora_modules
+from vllm.entrypoints.serve.utils.api_utils import process_lora_modules
 from vllm.logger import init_logger
 from vllm.reasoning import ReasoningParserManager
 from vllm.tasks import POOLING_TASKS, SupportedTask
@@ -39,6 +42,7 @@ from vllm.tool_parsers import ToolParserManager
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.system_utils import decorate_logs
+from vllm.v1.engine import CheckpointState, PauseMode
 
 from vllm_gaudi.v1.engine.multi_model_async_llm import MultiModelAsyncLLM
 
@@ -126,6 +130,9 @@ class MultiModelEngineClient(EngineClient):
     async def check_health(self) -> None:
         await self._engine.check_health()
 
+    async def check_health_generate(self, timeout_s: float) -> None:
+        await self._engine.check_health_generate(timeout_s)
+
     async def start_profile(self) -> None:
         await self._engine.start_profile()
 
@@ -144,11 +151,14 @@ class MultiModelEngineClient(EngineClient):
             reset_connector=reset_connector,
         )
 
-    async def sleep(self, level: int = 1, mode: str = "abort") -> None:
-        await self._engine.sleep(level=level, mode=mode)
+    async def sleep(self, level: int = 1, mode: str = "abort", reset_connector: bool = True) -> None:
+        await self._engine.sleep(level=level, mode=mode, reset_connector=reset_connector)
 
-    async def wake_up(self, tags: list[str] | None = None) -> None:
-        await self._engine.wake_up(tags=tags)
+    async def release_kv_cache_memory(self, reset_connector: bool = True) -> None:
+        await self._engine.release_kv_cache_memory(reset_connector=reset_connector)
+
+    async def wake_up(self, tags: list[str] | None = None) -> bool:
+        return await self._engine.wake_up(tags=tags)
 
     async def notify_kv_transfer_request_rejected(
         self,
@@ -166,6 +176,15 @@ class MultiModelEngineClient(EngineClient):
     async def is_sleeping(self) -> bool:
         return await self._engine.is_sleeping()
 
+    async def checkpoint_prepare(self, mode: PauseMode = "wait") -> str | None:
+        return await self._engine.checkpoint_prepare(mode)
+
+    async def checkpoint_restore(self) -> None:
+        await self._engine.checkpoint_restore()
+
+    async def checkpoint_state(self) -> tuple[CheckpointState, str | None]:
+        return await self._engine.checkpoint_state()
+
     async def add_lora(self, lora_request) -> bool:
         return await self._engine.add_lora(lora_request)
 
@@ -173,14 +192,9 @@ class MultiModelEngineClient(EngineClient):
         self,
         *,
         mode: str = "abort",
-        wait_for_inflight_requests: bool = False,
         clear_cache: bool = True,
     ) -> None:
-        await self._engine.pause_generation(
-            mode=mode,
-            wait_for_inflight_requests=wait_for_inflight_requests,
-            clear_cache=clear_cache,
-        )
+        await self._engine.pause_generation(mode=mode, clear_cache=clear_cache)
 
     async def resume_generation(self) -> None:
         await self._engine.resume_generation()
@@ -248,7 +262,7 @@ class MultiModelServingModels(OpenAIServingModels):
         return self.base_model_paths[0].name == model_name
 
     async def show_available_models(self):
-        from vllm.entrypoints.openai.engine.protocol import (
+        from vllm.entrypoints.serve.engine.protocol import (
             ModelCard,
             ModelList,
             ModelPermission,
@@ -499,6 +513,15 @@ async def _init_multi_model_state(
     frontend_settings = _resolve_frontend_settings(args, model_frontend_overrides, active_model_name)
     resolved_chat_template = load_chat_template(frontend_settings.chat_template)
 
+    # Upstream vllm#50195 hoisted both of these out of init_generate_state into
+    # the caller: default_chat_template_kwargs is now a required positional
+    # argument (the helper folds --cohere-format into it), and the tool server
+    # is read from state.tool_server instead of being built there. vllm#69468
+    # applies --cohere-format only when told the tokenizer mode is cohere.
+    default_chat_template_kwargs = resolve_default_chat_template_kwargs(
+        args, tokenizer_mode=state.vllm_config.model_config.tokenizer_mode)
+    state.tool_server = await init_tool_server(args) if "generate" in supported_tasks else None
+
     # Upstream vllm#44285 split OpenAIServingRender into a thin entrypoint
     # (ServingRender) plus an OnlineRenderer that owns the chat-template, tool
     # and reasoning configuration. Mirror that construction here so the
@@ -515,7 +538,7 @@ async def _init_multi_model_state(
         enable_auto_tools=frontend_settings.enable_auto_tool_choice,
         exclude_tools_when_tool_choice_none=args.exclude_tools_when_tool_choice_none,
         tool_parser=frontend_settings.tool_call_parser,
-        default_chat_template_kwargs=args.default_chat_template_kwargs,
+        default_chat_template_kwargs=default_chat_template_kwargs,
         log_error_stack=args.log_error_stack,
     )
     state.online_renderer = OnlineRenderer(**render_kwargs)
@@ -524,6 +547,7 @@ async def _init_multi_model_state(
         state.openai_serving_models,
         state.online_renderer,
         request_logger=request_logger,
+        tool_server=state.tool_server,
     )
 
     state.serving_tokenization = ServingTokenization(
@@ -532,8 +556,9 @@ async def _init_multi_model_state(
         request_logger=request_logger,
         chat_template=resolved_chat_template,
         chat_template_content_format=args.chat_template_content_format,
-        default_chat_template_kwargs=args.default_chat_template_kwargs,
+        default_chat_template_kwargs=default_chat_template_kwargs,
         trust_request_chat_template=args.trust_request_chat_template,
+        max_tokenize_tokens=args.max_tokenize_tokens,
     )
 
     if "generate" in supported_tasks:
@@ -543,7 +568,8 @@ async def _init_multi_model_state(
         state_args.enable_auto_tool_choice = frontend_settings.enable_auto_tool_choice
         state_args.tool_call_parser = frontend_settings.tool_call_parser
         state_args.chat_template = frontend_settings.chat_template
-        await init_generate_state(engine_client, state, state_args, request_logger, supported_tasks)
+        await init_generate_state(engine_client, state, state_args, request_logger, supported_tasks,
+                                  default_chat_template_kwargs)
 
     if "transcription" in supported_tasks or "realtime" in supported_tasks:
         from vllm.entrypoints.speech_to_text.factories import init_speech_to_text_state
@@ -709,6 +735,11 @@ async def _run_multi_model_server_worker(
 
 async def _run_multi_model_server(args: Namespace) -> None:
     decorate_logs("APIServer")
+
+    # Patch args.model with the actual default model from the multi-model config
+    # so that setup_server logs the correct model name in the banner.
+    config = _load_multi_model_config(_resolve_multi_model_config_path())
+    args.model = config.model_configs[config.default_model].model
 
     listen_address, sock = setup_server(args, reuse_port=False)
     await _run_multi_model_server_worker(listen_address, sock, args)

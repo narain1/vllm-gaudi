@@ -21,7 +21,8 @@ from vllm_gaudi.extension.bucketing.linear import LinearBucketingStrategy
 from vllm_gaudi.extension.bucketing.padding_aware import PaddingAwareBucketingStrategy
 from vllm_gaudi.extension.config import Config, Eq, All, Disabled, Kernel, Value, Env, boolean
 from vllm_gaudi.extension.features import get_user_flags, get_features
-from vllm_gaudi.extension.ops import _fsdpa_prompt_attention, dynamic_quant
+from vllm_gaudi.extension.ops import (_fsdpa_prompt_attention, _fsdpa_num_q_tiles, _FSDPA_PLANE_MAX_BYTES,
+                                      dynamic_quant)
 from vllm_gaudi.extension.utils import (
     ModuleFP8FusedSDPA,
     ModuleFusedSDPA,
@@ -550,6 +551,61 @@ class TestManualModuleConstruction:
 
 
 # ---------------------------------------------------------------------------
+# _merge_chunk tests
+# ---------------------------------------------------------------------------
+
+
+class TestMergeChunk:
+    """Tests for SlicedFusedSDPABase._merge_chunk online-softmax merging."""
+
+    @staticmethod
+    def _chunk(rows=4, dim=8, seed=0):
+        g = torch.Generator().manual_seed(seed)
+        out = torch.randn(1, 1, rows, dim, generator=g)
+        m = torch.randn(1, 1, rows, 1, generator=g)
+        linv = torch.rand(1, 1, rows, 1, generator=g) + 0.5
+        return out, m, linv
+
+    @staticmethod
+    def _masked_chunk(rows=4, dim=8):
+        # What sdpa_recomp_fwd returns for rows whose mask is entirely -inf.
+        return (torch.full((1, 1, rows, dim), float('nan')), torch.full(
+            (1, 1, rows, 1), -math.inf), torch.full((1, 1, rows, 1), float('nan')))
+
+    def test_merge_matches_joint_softmax(self):
+        out_a, m_a, linv_a = self._chunk(seed=0)
+        out_b, m_b, linv_b = self._chunk(seed=1)
+        out, m, linv = SlicedFusedSDPABase._merge_chunk(out_a, m_a, linv_a, out_b, m_b, linv_b)
+        w_a = torch.exp(m_a - m) / linv_a
+        w_b = torch.exp(m_b - m) / linv_b
+        torch.testing.assert_close(out, (w_a * out_a + w_b * out_b) / (w_a + w_b))
+        torch.testing.assert_close(linv, 1.0 / (w_a + w_b))
+
+    def test_fully_masked_chunk_is_ignored(self):
+        out_a, m_a, linv_a = self._chunk()
+        out, m, linv = SlicedFusedSDPABase._merge_chunk(out_a, m_a, linv_a, *self._masked_chunk())
+        torch.testing.assert_close(out, out_a)
+        torch.testing.assert_close(m, m_a)
+        torch.testing.assert_close(linv, linv_a)
+
+    def test_fully_masked_last_is_ignored(self):
+        out_b, m_b, linv_b = self._chunk()
+        out, m, linv = SlicedFusedSDPABase._merge_chunk(*self._masked_chunk(), out_b, m_b, linv_b)
+        torch.testing.assert_close(out, out_b)
+        torch.testing.assert_close(m, m_b)
+        torch.testing.assert_close(linv, linv_b)
+
+    def test_both_fully_masked_stays_finite(self):
+        out, m, linv = SlicedFusedSDPABase._merge_chunk(*self._masked_chunk(), *self._masked_chunk())
+        assert not torch.isnan(out).any()
+        assert not torch.isnan(linv).any()
+        # A later valid chunk must still merge cleanly.
+        out_c, m_c, linv_c = self._chunk()
+        out, m, linv = SlicedFusedSDPABase._merge_chunk(out, m, linv, out_c, m_c, linv_c)
+        torch.testing.assert_close(out, out_c)
+
+
+# ---------------------------------------------------------------------------
 # ModuleFusedSDPA.forward dispatch tests
 # ---------------------------------------------------------------------------
 
@@ -965,7 +1021,7 @@ def _generate_realistic_qkv(bs,
     return q, k, v
 
 
-def _build_causal_mask(valid_shape, pad_shape, device='hpu', dtype=torch.bfloat16):
+def _build_causal_mask(valid_shape, pad_shape, device='hpu', dtype=torch.bfloat16, off_value=-3e38):
     """Build a causal attention mask with prefix context and padding.
 
     Follows ``get_attention_mask`` from ``profile_fsdpa_apc.py``.
@@ -973,15 +1029,16 @@ def _build_causal_mask(valid_shape, pad_shape, device='hpu', dtype=torch.bfloat1
     Args:
         valid_shape: ``(bs, q_len, ctx_len)`` – valid (unpadded) lengths.
         pad_shape: ``(bs_pad, q_len_pad, ctx_len_pad)`` – padded lengths.
+        off_value: fill for masked positions. ``HPUModelRunner._set_attn_bias``
+            uses ``-inf``.
 
     Returns:
         attn_bias of shape ``(bs_pad, 1, q_len_pad, q_len_pad + ctx_len_pad)``
-        where masked positions are filled with ``-3e38`` and valid positions
-        are ``0``.
+        where masked positions are filled with ``off_value`` and valid
+        positions are ``0``.
     """
     _, q_len, ctx_len = valid_shape
     bs_pad, q_len_pad, ctx_len_pad = pad_shape
-    off_value = -3e38  # finite value to avoid nan in exp() during chunk rescaling
 
     context_len_t = torch.tensor([ctx_len], dtype=torch.int32, device=device)
     query_lens_t = torch.tensor([q_len], dtype=torch.int32, device=device)
@@ -1003,6 +1060,39 @@ def _build_causal_mask(valid_shape, pad_shape, device='hpu', dtype=torch.bfloat1
     attn_bias = torch.zeros_like(mask, dtype=dtype).masked_fill_(mask, off_value)
     assert attn_bias.shape == (bs_pad, 1, q_len_pad, q_len_pad + ctx_len_pad)
     return attn_bias
+
+
+def _fp32_reference_attention(q, k, v, attn_mask, rows_per_block=256):
+    """Unsliced fp32 attention on CPU, the ground truth for the sliced HPU paths.
+
+    A single FusedSDPA call is not a safe reference: on Gaudi 3 it returns wrong rows
+    for some shapes, e.g. q_len 1152 with kv_len 9472. Query rows are independent, so
+    they are processed in blocks to bound the size of the logits.
+
+    Args:
+        q: ``(bs, heads, q_len, head_dim)``.
+        k, v: ``(bs, kv_heads, kv_len, head_dim)``; query head ``h`` uses kv head
+            ``h // (heads // kv_heads)``, like FusedSDPA's GQA reshape.
+        attn_mask: additive bias of shape ``(bs, 1, q_len, kv_len)``.
+        rows_per_block: query rows per block.
+
+    Returns:
+        fp32 CPU tensor of shape ``(bs, heads, q_len, head_dim)``.
+    """
+    assert q.shape[1] % k.shape[1] == 0, f'heads {q.shape[1]} not divisible by kv_heads {k.shape[1]}'
+    q_kv_lens = (q.shape[-2], k.shape[-2])
+    assert attn_mask.shape[-2:] == q_kv_lens, f'mask {tuple(attn_mask.shape)} is not (.., q_len, kv_len)'
+    q, k, v, attn_mask = (x.detach().to('cpu', torch.float32) for x in (q, k, v, attn_mask))
+    rep = q.shape[1] // k.shape[1]
+    k = k.repeat_interleave(rep, dim=1)
+    v = v.repeat_interleave(rep, dim=1)
+    scale = 1.0 / math.sqrt(q.shape[-1])
+    out = torch.empty_like(q)
+    for start in range(0, q.shape[-2], rows_per_block):
+        end = min(start + rows_per_block, q.shape[-2])
+        logits = torch.matmul(q[..., start:end, :], k.transpose(-1, -2)) * scale + attn_mask[..., start:end, :]
+        out[..., start:end, :] = torch.matmul(torch.softmax(logits, dim=-1), v)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1028,7 +1118,7 @@ sliced_out = TestFsdpaSlicingAccuracy{dtype}._run_sliced(
     graph_breaks={graph_breaks}, mode='{mode}')
 
 cos_sim = torch.nn.functional.cosine_similarity(
-    ref_out.flatten().float(), sliced_out.flatten().float(), dim=0).item()
+    ref_out.flatten().float(), sliced_out.flatten().float().cpu(), dim=0).item()
 print(json.dumps({{'cos_sim': cos_sim}}))
 """
 
@@ -1065,34 +1155,16 @@ def _run_accuracy_subprocess(dtype, q_len, ctx_len, chunk_size, graph_breaks, mo
 
 @requires_hpu
 class TestFsdpaSlicingAccuracyBF16:
-    """Compare BF16 FusedSDPA output with slicing enabled vs disabled on HPU.
+    """Compare BF16 SlicedFusedSDPA output on HPU with an unsliced fp32 attention.
 
-    Reference uses FusedSDPA.apply with is_causal=False and the full mask
-    (equivalent to BucketSDPA_bf16_origin in the profile script).
-    Sliced uses SlicedFusedSDPA which chunks the
-    is_causal=True+mask operation.
+    Sliced uses SlicedFusedSDPA which chunks the is_causal=True+mask operation.
+    Reference is ``_fp32_reference_attention`` with the full mask.
     """
 
     @staticmethod
     def _run_reference(q, k, v, attn_mask):
-        """Non-sliced reference: single FusedSDPA call with full mask."""
-        from habana_frameworks.torch.hpex.kernels import FusedSDPA
-        with torch.inference_mode():
-            output = FusedSDPA.apply(
-                q,
-                k,
-                v,
-                attn_mask,
-                0.0,  # dropout_p
-                False,  # is_causal (mask encodes causality)
-                None,  # scale
-                'fast',  # softmax_mode
-                True,  # recompute_mode
-                None,  # valid_sequence_lengths
-                'right',  # padding_side
-            )
-        torch.hpu.synchronize()
-        return output
+        """Unsliced fp32 CPU reference with the full mask."""
+        return _fp32_reference_attention(q, k, v, attn_mask)
 
     @staticmethod
     def _run_sliced(q, k, v, attn_mask, slice_thld, chunk_size, q_pad, ctx_pad, graph_breaks=False, mode='eager'):
@@ -1154,43 +1226,59 @@ class TestFsdpaSlicingAccuracyBF16:
                                           mode=mode)
 
             cos_sim = torch.nn.functional.cosine_similarity(ref_out.flatten().float(),
-                                                            sliced_out.flatten().float(),
+                                                            sliced_out.flatten().float().cpu(),
                                                             dim=0).item()
 
+        assert cos_sim > 0.999, f"BF16 cosine similarity too low: {cos_sim}"
+
+    @pytest.mark.parametrize("mode", ["eager", "compile"])
+    @pytest.mark.parametrize("q_len,ctx_len,ctx_pad", [
+        (8192, 8192, 4096),
+        (8185, 8185, 8199),
+    ])
+    def test_bf16_fully_padded_ctx_chunk(self, q_len, ctx_len, ctx_pad, mode):
+        """Context padding spanning a whole chunk, with the runner's -inf mask, must not produce NaN."""
+        bs, heads, kv_heads, head_dim, chunk_size = 1, 8, 2, 128, 4096
+        q_len_pad = 8192
+        ctx_len_pad = ctx_len + ctx_pad
+        kv_len_pad = q_len_pad + ctx_len_pad
+        q, k, v = _generate_realistic_qkv(bs, heads, kv_heads, head_dim, q_len_pad, kv_len_pad, device='hpu')
+        attn_mask = _build_causal_mask((bs, q_len, ctx_len), (bs, q_len_pad, ctx_len_pad),
+                                       device='hpu',
+                                       off_value=-math.inf)
+
+        ref_out = self._run_reference(q, k, v, attn_mask)
+        sliced_out = self._run_sliced(q,
+                                      k,
+                                      v,
+                                      attn_mask,
+                                      slice_thld=kv_len_pad,
+                                      chunk_size=chunk_size,
+                                      q_pad=q_len_pad - q_len,
+                                      ctx_pad=ctx_pad,
+                                      mode=mode)
+
+        assert not torch.isnan(sliced_out).any()
+        cos_sim = torch.nn.functional.cosine_similarity(ref_out[..., :q_len, :].flatten().float(),
+                                                        sliced_out[..., :q_len, :].flatten().float().cpu(),
+                                                        dim=0).item()
         assert cos_sim > 0.999, f"BF16 cosine similarity too low: {cos_sim}"
 
 
 @requires_hpu
 class TestFsdpaSlicingAccuracyFP8:
-    """Compare FP8 FusedSDPA sliced output against BF16 ground truth on HPU.
+    """Compare FP8 FusedSDPA sliced output on HPU with an unsliced fp32 attention.
 
-    Reference uses BF16 FusedSDPA.apply (ground truth) because the FP8
-    single-call kernel itself quantises its output to FP8, introducing
-    significant noise at attention-output magnitudes.  The sliced path
-    dequantises each chunk output to BF16/FP32 before merging, so it is
-    actually closer to the BF16 truth than a single FP8 call.
+    Reference is ``_fp32_reference_attention`` on the BF16 inputs, not a single
+    FP8 call: that kernel quantises its output to FP8, introducing significant
+    noise at attention-output magnitudes. The sliced path dequantises each chunk
+    output to BF16/FP32 before merging.
     """
 
     @staticmethod
     def _run_reference(q, k, v, attn_mask):
-        """BF16 ground-truth reference: single FusedSDPA call with full mask."""
-        from habana_frameworks.torch.hpex.kernels import FusedSDPA
-        with torch.inference_mode():
-            output = FusedSDPA.apply(
-                q,
-                k,
-                v,
-                attn_mask,
-                0.0,  # dropout_p
-                False,  # is_causal (mask encodes causality)
-                None,  # scale
-                'fast',  # softmax_mode
-                True,  # recompute_mode
-                None,  # valid_sequence_lengths
-                'right',  # padding_side
-            )
-        torch.hpu.synchronize()
-        return output
+        """Unsliced fp32 CPU reference on the BF16 inputs with the full mask."""
+        return _fp32_reference_attention(q, k, v, attn_mask)
 
     @staticmethod
     def _run_sliced(q, k, v, attn_mask, slice_thld, chunk_size, q_pad, ctx_pad, graph_breaks=False, mode='eager'):
@@ -1269,10 +1357,108 @@ class TestFsdpaSlicingAccuracyFP8:
                                           mode=mode)
 
             cos_sim = torch.nn.functional.cosine_similarity(ref_out.flatten().float(),
-                                                            sliced_out.flatten().float(),
+                                                            sliced_out.flatten().float().cpu(),
                                                             dim=0).item()
 
         assert cos_sim > 0.99, f"FP8 cosine similarity too low: {cos_sim}"
+
+    @pytest.mark.parametrize("mode", ["eager", "compile"])
+    def test_fp8_fully_padded_ctx_chunk(self, mode):
+        """Context padding spanning a whole chunk, with the runner's -inf mask, must not produce NaN."""
+        bs, heads, kv_heads, head_dim, chunk_size = 1, 8, 2, 128, 4096
+        q_len, ctx_len, ctx_pad = 8185, 8185, 8199
+        q_len_pad = 8192
+        ctx_len_pad = ctx_len + ctx_pad
+        kv_len_pad = q_len_pad + ctx_len_pad
+        q, k, v = _generate_realistic_qkv(bs, heads, kv_heads, head_dim, q_len_pad, kv_len_pad, device='hpu')
+        attn_mask = _build_causal_mask((bs, q_len, ctx_len), (bs, q_len_pad, ctx_len_pad),
+                                       device='hpu',
+                                       off_value=-math.inf)
+
+        ref_out = self._run_reference(q, k, v, attn_mask)
+        sliced_out = self._run_sliced(q,
+                                      k,
+                                      v,
+                                      attn_mask,
+                                      slice_thld=kv_len_pad,
+                                      chunk_size=chunk_size,
+                                      q_pad=q_len_pad - q_len,
+                                      ctx_pad=ctx_pad,
+                                      mode=mode)
+
+        assert not torch.isnan(sliced_out).any()
+        cos_sim = torch.nn.functional.cosine_similarity(ref_out[..., :q_len, :].flatten().float(),
+                                                        sliced_out[..., :q_len, :].flatten().float().cpu(),
+                                                        dim=0).item()
+        assert cos_sim > 0.99, f"FP8 cosine similarity too low: {cos_sim}"
+
+
+@requires_hpu
+class TestFsdpaQTilingAccuracy:
+    """Query-tiling (VLLM_HPU_FSDPA_Q_TILE_ENABLE) fixes the FusedSDPA overflow NaN.
+
+    A query tile attends to the *full* K/V, so each tile's softmax is already
+    complete and the tiles simply concatenate -- there is no online-softmax
+    rescaling as in KV slicing. Splitting the query dim is therefore exact, and it
+    keeps every q x kv bias plane under the 2**31-byte 32-bit-offset limit that the
+    kernel overflows.
+    """
+
+    HEAD_DIM = 128
+
+    @staticmethod
+    def _fsdpa_apply():
+        from habana_frameworks.torch.hpex.kernels import FusedSDPA
+        return FusedSDPA.apply
+
+    def _run_fn(self, q, k, v, bias, scale, enable, limit):
+        """Run _fsdpa_prompt_attention with the q-tiling flag and byte limit patched.
+
+        q/k/v arrive as [bs, heads, seq, dim]; the function transposes internally,
+        so we hand it [bs, seq, heads, dim]. Returns (output, num_q_tiles)."""
+        cfg = MagicMock()
+        cfg.fp32_softmax = False
+        cfg.enable_fsdpa_q_tiling = enable
+        with patch('vllm_gaudi.extension.ops.get_config', return_value=cfg), \
+             patch('vllm_gaudi.extension.ops._FSDPA_PLANE_MAX_BYTES', limit):
+            num_tiles = _fsdpa_num_q_tiles(bias)
+            with torch.inference_mode():
+                out = _fsdpa_prompt_attention(query=q.transpose(1, 2),
+                                              key=k.transpose(1, 2),
+                                              value=v.transpose(1, 2),
+                                              scale=scale,
+                                              fsdpa_op=self._fsdpa_apply(),
+                                              is_causal=False,
+                                              attn_bias=bias)
+        torch.hpu.synchronize()
+        return out, num_tiles
+
+    def test_qtiling_fixes_nan_at_overflow_size(self):
+        """Regression: with the flag ON, a *real* overflow-sized bias plane is finite.
+
+        Untiled, at q_len x kv_len x 2 >= 2**31 bytes the FusedSDPA kernel wraps a
+        signed-int32 byte offset while striding the bias plane, reads garbage, and
+        silently returns NaN/Inf. With the flag ON the query dim is tiled so every
+        plane stays under 2**31 bytes; the output must be fully finite.
+
+        Allocates a ~2 GiB bias plane, so it is HPU-only and comparatively slow.
+        """
+        bs, heads, kv_heads, head_dim = 1, 8, 2, self.HEAD_DIM
+        q_len, kv_len = 8192, 131072  # 8192 * 131072 * 2 == 2**31 bytes exactly
+        assert q_len * kv_len * 2 >= _FSDPA_PLANE_MAX_BYTES
+
+        torch.manual_seed(42)
+        q = torch.randn(bs, heads, q_len, head_dim, dtype=torch.bfloat16, device='hpu') * 3.0
+        k = torch.randn(bs, kv_heads, kv_len, head_dim, dtype=torch.bfloat16, device='hpu')
+        v = torch.randn(bs, kv_heads, kv_len, head_dim, dtype=torch.bfloat16, device='hpu')
+        bias = torch.zeros(bs, 1, q_len, kv_len, dtype=torch.bfloat16, device='hpu')
+        scale = head_dim**-0.5
+
+        # flag ON -> tiled -> every plane < 2**31 bytes -> finite output.
+        tiled, n_on = self._run_fn(q, k, v, bias, scale, enable=True, limit=_FSDPA_PLANE_MAX_BYTES)
+        assert n_on > 1, f"overflow-sized plane should tile, got num_q_tiles={n_on}"
+        assert torch.isfinite(tiled).all(), \
+            f"q-tiling still produced non-finite output (tiles={n_on})"
 
 
 # ---------------------------------------------------------------------------

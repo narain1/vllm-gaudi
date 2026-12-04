@@ -14,12 +14,14 @@ import cloudpickle
 from vllm import envs
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
-from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.cache import engine_receiver_cache_from_config
 from vllm.platforms import current_platform
 from vllm.utils.hashing import get_hash_fn_by_name
-from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash, resolve_kv_cache_block_sizes
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.structured_output import StructuredOutputManager
+
+from vllm_gaudi.v1.worker.host_headroom import collect_host_headroom_reports, guard_host_headroom
 
 logger = init_logger(__name__)
 _QUANT_CONFIG_UNCHANGED = object()
@@ -88,8 +90,14 @@ def _reset_executor_sleep_state(model_executor: Any) -> None:
         else:
             model_executor.sleeping_tags = set()
 
-    model_executor.is_sleeping = False
-    logger.info("[gaudi_reconfigure] executor sleeping tags reset")
+    # Upstream vllm#44890 turned `is_sleeping` into a read-only property
+    # computed from `sleeping_tags` (Executor.is_sleeping -> bool(self.sleeping_tags)),
+    # so assigning it raises AttributeError on executors built against that
+    # vllm. Clearing sleeping_tags above already makes the property read
+    # False there; only assign the plain attribute on older executors where
+    # is_sleeping is still a writable instance attribute.
+    if not isinstance(getattr(type(model_executor), "is_sleeping", None), property):
+        model_executor.is_sleeping = False
 
 
 def _require_reconfigure_attr(config: Any, path: tuple[str, ...]) -> None:
@@ -161,9 +169,9 @@ def _normalize_reconfigure_config_for_platform(config: VllmConfig) -> None:
         "[gaudi_reconfigure] platform config normalization failed for model %s: %s",
     )
 
-    # Granite hybrid switch path can arrive with mamba_cache_mode=none and
-    # no padded Mamba page size, which later makes KV page-size unification
-    # fail in vLLM core. Force align-mode metadata in that case.
+    # Granite hybrid switch path can arrive without a usable
+    # mamba_block_size and with no padded Mamba page size, which later makes
+    # KV page-size unification fail in vLLM core. Fill both in that case.
     try:
         model_config = getattr(config, "model_config", None)
         cache_config = getattr(config, "cache_config", None)
@@ -175,18 +183,25 @@ def _normalize_reconfigure_config_for_platform(config: VllmConfig) -> None:
         if not is_granite_hybrid:
             return
 
-        mamba_mode = getattr(cache_config, "mamba_cache_mode", None)
-        if isinstance(mamba_mode, str) and mamba_mode.lower() == "none":
-            cache_config.mamba_cache_mode = "align"
-
-        if getattr(cache_config, "mamba_block_size", None) in (None, 0):
-            cache_config.mamba_block_size = cache_config.block_size
+        # Size Mamba blocks as vLLM's MambaModelConfig does on a cold start:
+        # with prefix caching one per attention block, without it one per
+        # sequence (max_model_len). Without prefix caching the Mamba manager
+        # frees every block before the last computed token's, and the runner
+        # reads the state from the first one, so it must cover the sequence.
+        max_model_len = getattr(model_config, "max_model_len", None)
+        mamba_bs = getattr(cache_config, "mamba_block_size", None)
+        if getattr(cache_config, "enable_prefix_caching", False):
+            if mamba_bs is None or mamba_bs == 0 or (max_model_len is not None and mamba_bs == max_model_len):
+                cache_config.mamba_block_size = cache_config.block_size
+        elif max_model_len is not None:
+            cache_config.mamba_block_size = max_model_len
 
         # Ensure mamba_page_size_padded exists. Final divisibility and other
         # backend-specific alignment should be handled by platform hooks.
         from vllm.model_executor.models import ModelRegistry
 
-        if getattr(cache_config, "mamba_page_size_padded", None) is None:
+        mamba_page_size_was_none = getattr(cache_config, "mamba_page_size_padded", None) is None
+        if mamba_page_size_was_none:
             model_cls, _ = ModelRegistry.resolve_model_cls(
                 model_config.architecture,
                 model_config=model_config,
@@ -198,12 +213,13 @@ def _normalize_reconfigure_config_for_platform(config: VllmConfig) -> None:
             ).page_size_bytes
             cache_config.mamba_page_size_padded = raw_mamba_page
 
-        # Re-run platform normalization after applying Granite-specific
-        # fallback fields so alignment math stays centralized.
-        _run_platform_normalization(
-            config,
-            "[gaudi_reconfigure] Granite hybrid mamba alignment fallback failed for model %s: %s",
-        )
+        # Re-run platform normalization only when the fallback above had to
+        # supply mamba_page_size_padded from scratch (it was None).
+        if mamba_page_size_was_none:
+            _run_platform_normalization(
+                config,
+                "[gaudi_reconfigure] Granite hybrid mamba alignment fallback failed for model %s: %s",
+            )
     except Exception:
         raise
 
@@ -244,10 +260,22 @@ def install_engine_core_patch() -> None:
             logger.info("[gaudi_reconfigure] start: target_model=%s", new_config.model_config.model)
             memory_before_mb = _collect_total_hpu_used_memory_mb(self)
 
+            if not getattr(self.model_executor, "is_sleeping", False):
+
+                def _collect_headroom_reports(trim: bool) -> Any:
+                    try:
+                        return collect_host_headroom_reports(self, trim)
+                    except Exception as exc:  # pragma: no cover - best effort
+                        logger.warning("[gaudi_reconfigure] host headroom check unavailable: %s", exc)
+                        return None
+
+                guard_host_headroom(_collect_headroom_reports,
+                                    action="Reconfigure",
+                                    outcome="the current model stays loaded")
+
             # Pause scheduling and clear caches to avoid mixed state.
             try:
                 self.pause_scheduler(mode="abort", clear_cache=True)
-                logger.info("[gaudi_reconfigure] scheduler paused and caches reset")
             except Exception as exc:  # pragma: no cover - best effort
                 logger.warning("Failed to pause scheduler before reconfigure: %s", exc)
 
@@ -257,7 +285,6 @@ def install_engine_core_patch() -> None:
                     logger.warning("[gaudi_reconfigure] executor already marked sleeping before reconfigure")
                 else:
                     self.model_executor.sleep(level=1)
-                    logger.info("[gaudi_reconfigure] executor slept (level=1)")
             except Exception as exc:  # pragma: no cover - best effort
                 logger.warning("Failed to sleep executor before reconfigure: %s", exc)
 
@@ -285,7 +312,6 @@ def install_engine_core_patch() -> None:
                 load_kwargs["quant_config_path"] = quant_config_path
 
             self.collective_rpc("load_model", kwargs=load_kwargs)
-            logger.info("[gaudi_reconfigure] worker model reload complete")
 
             # Update config and reinitialize KV caches.
             self.vllm_config = new_config
@@ -293,14 +319,10 @@ def install_engine_core_patch() -> None:
 
             kv_cache_config = self._initialize_kv_caches(new_config)
             num_gpu_blocks = new_config.cache_config.num_gpu_blocks
-            logger.info(
-                "[gaudi_reconfigure] kv cache reinitialized: num_gpu_blocks=%d",
-                num_gpu_blocks,
-            )
+            logger.info("[gaudi_reconfigure] kv cache reinitialized: num_gpu_blocks=%d", num_gpu_blocks)
 
             # Rebuild structured output manager.
             self.structured_output_manager = StructuredOutputManager(new_config)
-            logger.info("[gaudi_reconfigure] structured output manager rebuilt")
 
             # Rebuild scheduler.
             Scheduler = new_config.scheduler_config.get_scheduler_cls()
@@ -308,29 +330,27 @@ def install_engine_core_patch() -> None:
                 logger.warning("Disabling chunked prefill for model without KVCache")
                 new_config.scheduler_config.enable_chunked_prefill = False
 
-            scheduler_block_size = (new_config.cache_config.block_size *
-                                    new_config.parallel_config.decode_context_parallel_size *
-                                    new_config.parallel_config.prefill_context_parallel_size)
+            # Use the same block-size resolution as the initial EngineCore startup
+            # (core.py).
+            scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(kv_cache_config, new_config)
 
             self.scheduler = Scheduler(
                 vllm_config=new_config,
                 kv_cache_config=kv_cache_config,
                 structured_output_manager=self.structured_output_manager,
                 include_finished_set=False,
-                log_stats=self.log_stats,
+                collect_stats=self.collect_stats,
                 block_size=scheduler_block_size,
+                hash_block_size=hash_block_size,
             )
-            logger.info("[gaudi_reconfigure] scheduler rebuilt")
 
             self.use_spec_decode = new_config.speculative_config is not None
             if self.scheduler.connector is not None:  # type: ignore[has-type]
                 self.model_executor.init_kv_output_aggregator(self.scheduler.connector)  # type: ignore[arg-type]
-                logger.info("[gaudi_reconfigure] kv output aggregator initialized")
 
-            # Rebuild multimodal receiver cache.
-            self.mm_registry = mm_registry = MULTIMODAL_REGISTRY
-            self.mm_receiver_cache = mm_registry.engine_receiver_cache_from_config(new_config)
-            logger.info("[gaudi_reconfigure] multimodal receiver cache rebuilt")
+            # Rebuild multimodal receiver cache. Upstream PR #57913 moved the cache
+            # factories off MultiModalRegistry into vllm.multimodal.cache.
+            self.mm_receiver_cache = engine_receiver_cache_from_config(new_config)
 
             kv_connector = self.scheduler.get_kv_connector()
             if kv_connector is not None:
@@ -343,11 +363,13 @@ def install_engine_core_patch() -> None:
                         if worker_dict is not None:
                             content.update(worker_dict)
                     kv_connector.set_xfer_handshake_metadata_pp_aware(content)
-                    logger.info("[gaudi_reconfigure] kv connector handshake metadata refreshed")
 
             # Rebuild batch queue and scheduling helpers.
             self.batch_queue_size = new_config.max_concurrent_batches
             self.batch_queue = deque(maxlen=self.batch_queue_size) if self.batch_queue_size > 1 else None
+            # Step state that EngineCore.__init__ resets with the batch queue.
+            self.deferred_step = None
+            self.num_executed_steps = 0
 
             self.is_ec_consumer = (new_config.ec_transfer_config is None
                                    or new_config.ec_transfer_config.is_ec_consumer)
@@ -362,7 +384,6 @@ def install_engine_core_patch() -> None:
             self.step_fn = self.step if self.batch_queue is None else self.step_with_batch_queue
             self.async_scheduling = new_config.scheduler_config.async_scheduling
             self.aborts_queue = queue.Queue()
-            logger.info("[gaudi_reconfigure] execution state rebuilt")
 
             _reset_executor_sleep_state(self.model_executor)
 

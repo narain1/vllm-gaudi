@@ -6,7 +6,7 @@ import torch
 import contextlib
 import vllm.model_executor.custom_op as custom_op
 from vllm.model_executor.layers.linear import RowParallelLinear
-from vllm.model_executor.layers.fused_moe.layer import FusedMoE
+from vllm.model_executor.layers.fused_moe.layer import FusedMoEFactory as FusedMoE
 
 
 @contextlib.contextmanager
@@ -47,7 +47,7 @@ def create_row_parallel_linear(input_size, output_size, quant_config=None):
                              disable_tp=False)
 
 
-def create_fused_moe(quant_config=None):
+def create_fused_moe(quant_config=None, activation="silu", ckpt_names=("gate_proj", "down_proj", "up_proj")):
     return FusedMoE(num_experts=128,
                     top_k=8,
                     hidden_size=512,
@@ -65,13 +65,14 @@ def create_fused_moe(quant_config=None):
                     routed_scaling_factor=1.0,
                     e_score_correction_bias=None,
                     apply_router_weight_on_input=False,
-                    activation="silu",
+                    activation=activation,
                     enable_eplb=False,
                     num_redundant_experts=0,
                     has_bias=False,
                     is_sequence_parallel=False,
                     zero_expert_type=None,
-                    hash_indices_table=None)
+                    hash_indices_table=None,
+                    ckpt_names=ckpt_names)
 
 
 def get_data_path(filename):

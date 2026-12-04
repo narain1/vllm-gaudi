@@ -8,13 +8,16 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.utils.platform_utils import is_pin_memory_available
-from vllm.v1.kv_cache_interface import AttentionSpec, UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_offload.base import (
     BlockIDsLoadStoreSpec,
     CanonicalKVCacheRef,
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
+    DevicePointers,
+    GPULoadStoreSpec,
     LoadStoreSpec,
+    OffloadingWorker,
     TransferResult,
 )
 from vllm.v1.kv_offload.cpu.gpu_worker import (
@@ -257,8 +260,12 @@ def CPUOffloadingWorker_init_(
     self,
     kv_caches: CanonicalKVCaches,
     blocks_per_chunk: int,
-    num_cpu_blocks: int,
+    num_cpu_chunks: int,
     mmap_region=None,
+    canonical_layout: bool = False,
+    defer_host_setup: bool = False,
+    prefault_shard: tuple[int, int] | None = None,
+    pin_pace: float = 2.0,
 ):
     """HPU CPUOffloadingWorker initializer.
 
@@ -274,10 +281,29 @@ def CPUOffloadingWorker_init_(
             contract after vLLM PR #48150; the value is passed unchanged into
             the HPU ``SingleDirectionOffloadingHandler`` as its
             ``block_size_factor`` argument.
-        num_cpu_blocks: number of CPU blocks to allocate.
-        mmap_region: unused on HPU; accepted for upstream API parity.
+        num_cpu_chunks: number of CPU chunks to allocate. Renamed from
+            ``num_cpu_blocks`` to match the upstream constructor contract
+            after vLLM PR #52615 (block -> chunk terminology refactor).
+        mmap_region: must be None. ``CPUOffloadingSpec`` passes a shared
+            region only on CUDA and XPU; ``TieringOffloadingSpec`` always passes one,
+            and its other tiers read and write that region, which these
+            private CPU tensors would silently bypass, so it is refused.
+        canonical_layout: unused on HPU (needs ``mmap_region``).
+        defer_host_setup: unused on HPU; upstream forces ``async_init`` off on
+            non-CUDA platforms (vLLM PR #66583), so the CPU tier is set up here.
+        prefault_shard: unused on HPU (shared-region pre-faulting only).
+        pin_pace: unused on HPU (background pinning only).
     """
-    del mmap_region  # HPU offloading does not use a shared mmap region.
+    if mmap_region is not None:
+        raise NotImplementedError("HPU CPU offloading does not support a shared offload region "
+                                  "(TieringOffloadingSpec); use CPUOffloadingSpec.")
+    # HPU offloading does not use background host setup.
+    del canonical_layout, defer_host_setup, prefault_shard, pin_pace
+    # Upstream resolves GPU block IDs to device pointers against the first data
+    # ref of each group (vLLM PR #56076); keep its base/stride to invert that.
+    ref_tensor = kv_caches.tensors[kv_caches.group_data_refs[0][0].tensor_idx].tensor
+    self._ref_base_ptr = ref_tensor.data_ptr()
+    self._ref_block_stride = ref_tensor.stride(0)
     pin_memory = is_pin_memory_available()
     logger.info("Allocating %d CPU tensors...", len(kv_caches.tensors))
     gpu_tensors: list[torch.Tensor] = []
@@ -287,7 +313,7 @@ def CPUOffloadingWorker_init_(
         gpu_tensor = kv_cache_tensor.tensor.view(torch.int8).view((-1, gpu_page_size_bytes))
         cpu_page_size_bytes = gpu_page_size_bytes * blocks_per_chunk
         cpu_tensor = torch.zeros(
-            (num_cpu_blocks, cpu_page_size_bytes),
+            (num_cpu_chunks, cpu_page_size_bytes),
             dtype=torch.int8,
             device="cpu",
             pin_memory=pin_memory,
@@ -313,14 +339,44 @@ def CPUOffloadingWorker_init_(
     )
 
 
-def submit_store(self, job_id: int, src_spec: LoadStoreSpec, dst_spec: LoadStoreSpec) -> bool:
+def _device_ptrs_to_spec(self, device_ptrs: DevicePointers) -> GPULoadStoreSpec:
+    """Recover HPU block IDs from upstream pre-resolved device pointers.
+
+    Since vLLM PR #56076 the connector passes ``DevicePointers`` instead of a
+    ``GPULoadStoreSpec``. The HPU handler copies by block index, so invert
+    ``resolve_device_pointers`` for the first data ref of the single group.
+
+    Args:
+        device_ptrs: pointers built by upstream ``resolve_device_pointers``.
+
+    Returns:
+        The equivalent ``GPULoadStoreSpec``.
+    """
+    assert len(device_ptrs.group_block_counts) == 1
+    num_blocks = device_ptrs.group_block_counts[0]
+    offsets = device_ptrs.ptrs[:num_blocks].astype(np.int64) - self._ref_base_ptr
+    assert not np.any(offsets % self._ref_block_stride)
+    block_ids = offsets // self._ref_block_stride
+    return GPULoadStoreSpec(
+        block_ids.tolist(),
+        group_sizes=device_ptrs.group_block_counts,
+        block_indices=device_ptrs.block_indices,
+    )
+
+
+def submit_store(self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec) -> bool:
     """Async GPU -> CPU transfer."""
-    return self._store_handler.transfer_async(job_id, src_spec, dst_spec)
+    return self._store_handler.transfer_async(job_id, _device_ptrs_to_spec(self, device_ptrs), dst_spec)
 
 
-def submit_load(self, job_id: int, src_spec: LoadStoreSpec, dst_spec: LoadStoreSpec) -> bool:
-    """Async CPU -> GPU transfer."""
-    return self._load_handler.transfer_async(job_id, src_spec, dst_spec)
+def submit_load(self,
+                job_id: int,
+                src_spec: LoadStoreSpec,
+                device_ptrs: DevicePointers,
+                expedited: bool = False) -> bool:
+    """Async CPU -> GPU transfer; HPU has no expedited queue, so ``expedited`` is ignored."""
+    del expedited
+    return self._load_handler.transfer_async(job_id, src_spec, _device_ptrs_to_spec(self, device_ptrs))
 
 
 def worker_get_finished(self) -> list[TransferResult]:
@@ -344,6 +400,11 @@ SingleDirectionOffloadingHandler.wait = wait
 SingleDirectionOffloadingHandler.shutdown = shutdown
 
 CPUOffloadingWorker.__init__ = CPUOffloadingWorker_init_
+# The HPU worker is ready once constructed: use the base no-ops instead of
+# upstream's background setup (vLLM PR #66583), which reads state set only by
+# the upstream initializer.
+CPUOffloadingWorker.start_deferred_setup = OffloadingWorker.start_deferred_setup
+CPUOffloadingWorker.is_ready = OffloadingWorker.is_ready
 CPUOffloadingWorker.submit_store = submit_store
 CPUOffloadingWorker.submit_load = submit_load
 CPUOffloadingWorker.get_finished = worker_get_finished
@@ -371,14 +432,7 @@ def register_kv_caches(
     page_size_bytes: dict[str, int] = {}
 
     for kv_cache_group in self.kv_cache_config.kv_cache_groups:
-        group_layer_names = kv_cache_group.layer_names
-        group_kv_cache_spec = kv_cache_group.kv_cache_spec
-        if isinstance(group_kv_cache_spec, UniformTypeKVCacheSpecs):
-            per_layer_specs = group_kv_cache_spec.kv_cache_specs
-        else:
-            per_layer_specs = {}
-        for layer_name in group_layer_names:
-            layer_kv_cache_spec = per_layer_specs.get(layer_name, group_kv_cache_spec)
+        for layer_name, layer_kv_cache_spec in kv_cache_group.kv_cache_specs.items():
             if not isinstance(layer_kv_cache_spec, AttentionSpec):
                 raise NotImplementedError(f"HPU offloading does not support {type(layer_kv_cache_spec)}")
 
@@ -402,12 +456,22 @@ def register_kv_caches(
             # per-tensor page size (all tensors in a TensorTuple have equal size)
             page_size_bytes[layer_name] = block_tensors_for_layer[0].shape[1]
 
-    # Build CanonicalKVCaches
+    # Build CanonicalKVCaches.
+    # After vLLM PR #51718, KVCacheTensor.layers are COALESCED into one backing
+    # allocation at distinct strided offsets — they do NOT share KV data, so
+    # aliasing every layer's refs to the first would offload/restore wrong data.
+    # Canonicalize each layer independently and group only layers that genuinely
+    # alias the same buffer (cross-layer KV sharing) by identical view identity,
+    # mirroring upstream OffloadingConnectorWorker.register_kv_caches.
     block_tensors: list[CanonicalKVCacheTensor] = []
     block_data_refs: dict[str, list[CanonicalKVCacheRef]] = defaultdict(list)
-    for kv_cache_tensor in self.kv_cache_config.kv_cache_tensors:
-        tensor_layer_names = kv_cache_tensor.shared_by
 
+    aliased_layers: dict[tuple[tuple[int, tuple[int, ...]], ...], list[str]] = defaultdict(list)
+    for layer_name, layer_tensors in tensors_per_block.items():
+        alias_key = tuple((t.data_ptr(), tuple(t.stride())) for t in layer_tensors)
+        aliased_layers[alias_key].append(layer_name)
+
+    for tensor_layer_names in aliased_layers.values():
         first_layer_name = tensor_layer_names[0]
         for tensor in tensors_per_block[first_layer_name]:
             block_tensors.append(

@@ -5,7 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 ###############################################################################
 
-from vllm_gaudi.extension.config import Not, Hardware, VersionRange, ModelType, Kernel, Any, All, Value, ValueFromList, Env, Eq, Disabled, Enabled, MinPackageVersion, boolean, to_dict, split_values_and_flags, list_of
+from vllm_gaudi.extension.config import Not, Hardware, Lazy, VersionRange, ModelType, Kernel, Any, All, Value, ValueFromList, Env, Eq, Disabled, Enabled, MinPackageVersion, boolean, to_dict, split_values_and_flags, list_of
 from vllm_gaudi.extension.kernels import fsdpa, block_softmax_adjustment
 from vllm_gaudi.extension.validation import for_all, choice
 
@@ -61,6 +61,9 @@ def get_user_flags():
         Env('VLLM_HPU_FSDPA_SLICE_SEQ_LEN_THLD', int),
         Env('VLLM_HPU_FSDPA_SLICE_CHUNK_SIZE', int),
         Env('VLLM_HPU_FSDPA_SLICE_WITH_GRAPH_BREAKS', boolean),
+
+        # FusedSDPA query tiling flags
+        Env('VLLM_HPU_FSDPA_Q_TILE_ENABLE', boolean),
     ]
     return to_dict(flags)
 
@@ -105,16 +108,45 @@ def get_features():
         Value('regional_compilation', True, env_var='VLLM_T_COMPILE_REGIONAL_COMPILATION', env_var_type=boolean),
         Value('dynamic_shapes_compilation', True, env_var='VLLM_T_COMPILE_DYNAMIC_SHAPES', env_var_type=boolean),
         Value('fullgraph_compilation', False, env_var='VLLM_T_COMPILE_FULLGRAPH', env_var_type=boolean),
+        # Re-run every prompt bucket in the validation warmup (see
+        # HPUModelRunner._validation_warmup). Smaller buckets make Dynamo compile
+        # more general graphs, which inference then picks for the larger buckets
+        # warmed before them; without the re-run, their recipes compile on the
+        # first real prompts. Lazy mode runs without Dynamo, so nothing is shadowed.
+        # On by default only with prefix caching: without it, the first prompts
+        # after a boot gain little for the same warmup cost.
+        Value('prompt_validation_warmup',
+              All(ModelType('nemotron_h'), Enabled('enable_prefix_caching'), Not(Lazy())),
+              env_var='VLLM_PROMPT_VALIDATION_WARMUP',
+              env_var_type=boolean),
+        Value('mamba_split_prefill_graph',
+              All(ModelType('granitemoehybrid'), Disabled('fullgraph_compilation'), Not(Lazy()))),
+        Value('prefer_128_kernel_blocks', ModelType('nemotron_h')),
         Value('scale_adjustment', True, env_var='VLLM_SCALE_ADJUSTMENT', env_var_type=boolean),
         Value(
             'flatten_input',
-            Any(ModelType('qwen3_moe'), ModelType('qwen3_5_moe'), ModelType('granitemoe'), ModelType('glm4_moe'),
-                ModelType('gemma4'))),
+            Any(ModelType('qwen3_moe'), ModelType('qwen3_5'), ModelType('qwen3_5_text'), ModelType('granitemoe'),
+                ModelType('glm4_moe'), ModelType('gemma4'), ModelType('nemotron_h'))),
         Value('high_level_profiler_enabled', False, env_var='VLLM_PROFILER_ENABLED', env_var_type=boolean),
+        # Async scheduling together with speculative decoding (one draft token,
+        # EAGLE-style drafters). On by default for Nemotron-H, where it is
+        # validated, unless contiguous PA is on. Off: speculative decoding
+        # schedules synchronously. HpuPlatform mirrors the default.
+        Value('async_spec_decode',
+              All(ModelType('nemotron_h'), Disabled('use_contiguous_pa')),
+              env_var='VLLM_HPU_ASYNC_SPEC_DECODE',
+              env_var_type=boolean),
         Value('track_graph_compilation', False, env_var='PT_HPU_METRICS_GC_DETAILS', env_var_type=boolean),
         Value('per_token_kv_scaling_support',
               All(VersionRange(">=1.24.0.350"), MinPackageVersion("neural_compressor_pt", "3.7")),
               env_var_type=boolean),
+        # Opt-in. For compressed-tensors WNA16 MoE, send the packed int4 expert
+        # weights straight to mixture_of_experts.int4_fused_weights instead of
+        # dequantizing every expert to bf16 on each forward. Falls back to the
+        # dequant path, with a warning, for non-4-bit weights, checkpoints with
+        # g_idx (actorder "group"), or bridges without the overload. See
+        # docs/configuration/env_variables.md.
+        Value('wna16_native_int4_moe', False, env_var='VLLM_WNA16_NATIVE_INT4_MOE', env_var_type=boolean),
         Value('moe_chunk', "", env_var='VLLM_MOE_CHUNK', env_var_type=list_of(int)),
         Value('moe_token_boundary', "", env_var='VLLM_MOE_TOKEN_BOUNDARY', env_var_type=list_of(int)),
         Value('row_parallel_chunks', 1, env_var='VLLM_ROW_PARALLEL_CHUNKS', env_var_type=int),
@@ -128,5 +160,9 @@ def get_features():
                   Kernel(fsdpa)),
               env_var='VLLM_HPU_FSDPA_SLICE_ENABLED',
               env_var_type=boolean),
+        # Splits the query dim of prompt attention so no per-call attn_bias reaches 2**31 bytes,
+        # which FusedSDPA cannot index (it silently returns NaN). Off by default: only long
+        # contexts with a wide context bucket can hit the limit.
+        Value('enable_fsdpa_q_tiling', False, env_var='VLLM_HPU_FSDPA_Q_TILE_ENABLE', env_var_type=boolean),
     ]
     return split_values_and_flags(features)

@@ -4,8 +4,6 @@
 # Added by the IBM Team, 2024
 # Adapted from https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/mamba/mamba_mixer2.py
 
-import logging
-
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -24,6 +22,7 @@ from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 
 from vllm.model_executor.layers.mamba.mamba_mixer2 import (
@@ -41,11 +40,34 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm_gaudi.ops.granite_causal_conv1d import (
     granite_causal_conv1d_fn,
     granite_causal_conv1d_update,
+    granite_causal_conv1d_update_spec,
 )
 from vllm_gaudi.ops.ssd_combined import hpu_mamba_chunk_scan_combined_varlen
-from vllm_gaudi.ops.ops_selector import get_selective_state_update_impl
+from vllm_gaudi.ops.ops_selector import get_selective_state_update_impl, selective_state_update_spec
+from vllm_gaudi.extension.runtime import get_config
+from vllm_gaudi.extension.logger import logger as init_logger
 
-logger = logging.getLogger(__name__)
+logger = init_logger()
+
+
+def _select_cache_group(t: torch.Tensor, group_idx: torch.Tensor) -> torch.Tensor:
+    """Row `group_idx` of a per-cache-group tensor shaped [num_groups, ...].
+
+    group_idx is a 0-dim long tensor (see maybe_set_mamba_kv_cache_groups_ids)
+    so torch.compile does not specialize on its value, which compiled every
+    graph containing a mamba layer once per cache group. It must go through
+    index_select: plain t[group_idx] makes dynamo call .item() on the index,
+    a graph break (aten._local_scalar_dense). Same approach as
+    HPUGatedDeltaNetAttention._resolve_state_indices.
+
+    A Python int is rejected rather than indexed: it would silently bring the
+    per-group specialization back. The isinstance check is resolved while
+    tracing, so it adds no graph break.
+    """
+    if not isinstance(group_idx, torch.Tensor):
+        raise TypeError(f"cache_group_idx must be a 0-dim tensor set by maybe_set_mamba_kv_cache_groups_ids, "
+                        f"got {type(group_idx).__name__}")
+    return t.index_select(0, group_idx.view(1)).squeeze(0)
 
 
 # Adapted from vllm.model_executor.layers.mamba.mamba_mixer2.Mixer2RMSNormGated
@@ -280,6 +302,10 @@ class HPUMambaMixer2(MambaMixer2):
         self.tped_dt_size = self.num_heads // self.tp_size
 
         self._split_weights_ready = False
+        # True when in_proj is quantized (e.g. FP8 compressed-tensors);
+        # the raw-weight split-GEMM path is invalid there, so forward()
+        # falls back to the quant-aware self.in_proj() call.
+        self._quantized_in_proj = False
 
         self.split_hidden_states_B_C_fn = lambda hidden_states_B_C: torch.split(
             hidden_states_B_C,
@@ -298,14 +324,21 @@ class HPUMambaMixer2(MambaMixer2):
     ):
         hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
 
-        # 1. Split in_proj into two GEMMs for TPC/MME pipelining.
-        #    GEMM 1 (states: x,B,C,dt) is dispatched to the MME first;
-        #    GEMM 2 (gate) is dispatched second.  The Gaudi runtime can
-        #    overlap GEMM 2 on the MME with conv+SSM TPC work that
-        #    depends only on GEMM 1.
-        states_proj = F.linear(hidden_states, self._states_weight, self._states_bias)
-
-        gate = F.linear(hidden_states, self._gate_weight, self._gate_bias)
+        if self._quantized_in_proj:
+            # Quantized in_proj: run the standard quant-aware projection and
+            # split its output. gate is the leading tped_intermediate_size
+            # block; the remainder (x, B, C, dt) is the states projection.
+            projected, _ = self.in_proj(hidden_states)
+            gate = projected[..., :self.tped_intermediate_size]
+            states_proj = projected[..., self.tped_intermediate_size:]
+        else:
+            # 1. Split in_proj into two GEMMs for TPC/MME pipelining.
+            #    GEMM 1 (states: x,B,C,dt) is dispatched to the MME first;
+            #    GEMM 2 (gate) is dispatched second.  The Gaudi runtime can
+            #    overlap GEMM 2 on the MME with conv+SSM TPC work that
+            #    depends only on GEMM 1.
+            states_proj = F.linear(hidden_states, self._states_weight, self._states_bias)
+            gate = F.linear(hidden_states, self._gate_weight, self._gate_bias)
 
         if mup_vector is not None:
             gate_size = self.tped_intermediate_size
@@ -331,6 +364,14 @@ class HPUMambaMixer2(MambaMixer2):
         # 5. Final linear projection
         output, _ = self.out_proj(hidden_states_varlen)
 
+        # flatten_input models (e.g. nemotron_h) keep the whole model in the
+        # flattened [num_tokens, hidden] layout, so the surrounding layers
+        # (MoE/MLP) expect a 2D tensor. out_proj already produces that shape,
+        # so return it as-is. Non-flatten mamba models run in the [batch, seq,
+        # hidden] layout and need the leading dims restored below.
+        if get_config().flatten_input:
+            return output
+
         if get_forward_context().attn_metadata.is_prompt:
             output = output.view(1, output.shape[0], output.shape[1])
         else:
@@ -351,19 +392,32 @@ class HPUMambaMixer2(MambaMixer2):
     # Called from apply_model_specific_patches() in hpu_model_runner.
     # ------------------------------------------------------------------
     def _init_split_weights(self):
+        # The split-GEMM optimization slices the raw in_proj weight and calls
+        # a plain F.linear, which is only valid for an unquantized weight whose
+        # logical layout is [out, hidden]. For a quantized in_proj (e.g. FP8
+        # compressed-tensors) the stored weight is packed/scaled and must go
+        # through the quant method's apply(); mark it so forward() uses the
+        # standard self.in_proj() path instead.
+        if not isinstance(self.in_proj.quant_method, UnquantizedLinearMethod):
+            self._quantized_in_proj = True
+            self._split_weights_ready = True
+            return
+
         gate_size = self.tped_intermediate_size
         w = self.in_proj.weight  # [total_out, hidden_size]
         b = self.in_proj.bias  # [total_out] or None
 
-        self._states_weight = w[gate_size:].clone()  # [states_out, hidden]
-        self._gate_weight = w[:gate_size].clone()  # [gate_out, hidden]
+        # Register as non-persistent buffers (same pattern as conv_weights)
+        # so that model.to(device/dtype) moves them automatically.
+        self.register_buffer("_states_weight", w[gate_size:].clone(), persistent=False)  # [states_out, hidden]
+        self.register_buffer("_gate_weight", w[:gate_size].clone(), persistent=False)  # [gate_out, hidden]
 
         if b is not None:
-            self._states_bias = b[gate_size:].clone()
-            self._gate_bias = b[:gate_size].clone()
+            self.register_buffer("_states_bias", b[gate_size:].clone(), persistent=False)
+            self.register_buffer("_gate_bias", b[:gate_size].clone(), persistent=False)
         else:
-            self._states_bias = None
-            self._gate_bias = None
+            self.register_buffer("_states_bias", None, persistent=False)
+            self.register_buffer("_gate_bias", None, persistent=False)
 
         self._split_weights_ready = True
 
@@ -390,11 +444,19 @@ class HPUMambaMixer2(MambaMixer2):
             conv_state = self_kv_cache[0]
             ssm_state = self_kv_cache[1]
 
-            load_indices_tensor = attn_metadata.load_indices_tensor[self.cache_group_idx]
-            store_indices_tensor = attn_metadata.store_indices_tensor[self.cache_group_idx]
+            load_indices_tensor = _select_cache_group(attn_metadata.load_indices_tensor, self.cache_group_idx)
+            store_indices_tensor = _select_cache_group(attn_metadata.store_indices_tensor, self.cache_group_idx)
+            # Decode with speculative decoding only (see the decode branch).
+            spec_store_indices = attn_metadata.mamba_spec_store_indices
+            spec_load_indices = spec_conv_offsets = None
+            if spec_store_indices is not None:
+                spec_store_indices = _select_cache_group(spec_store_indices, self.cache_group_idx)
+                spec_load_indices = _select_cache_group(attn_metadata.mamba_spec_load_indices, self.cache_group_idx)
+                spec_conv_offsets = attn_metadata.mamba_spec_conv_offsets
             if enable_prefix_caching and attn_metadata.is_prompt:
-                blocks_caching_range = attn_metadata.blocks_caching_range[self.cache_group_idx]
-                mamba_chunks_to_block_mapping = attn_metadata.mamba_chunks_to_block_mapping[self.cache_group_idx]
+                blocks_caching_range = _select_cache_group(attn_metadata.blocks_caching_range, self.cache_group_idx)
+                mamba_chunks_to_block_mapping = _select_cache_group(attn_metadata.mamba_chunks_to_block_mapping,
+                                                                    self.cache_group_idx)
                 seqlens_offsets_for_blocks = attn_metadata.seqlens_offsets_for_blocks
             else:
                 blocks_caching_range = None
@@ -447,6 +509,8 @@ class HPUMambaMixer2(MambaMixer2):
 
             # 3. State Space Model sequence transformation
             initial_states = None
+            # A 0-dim tensor instead of a bool graph-breaks here, which splits
+            # the prefill graph (see mamba_prep_initial_states).
             if attn_metadata.prep_initial_states:
                 initial_states = ssm_state[load_indices_tensor]
 
@@ -479,17 +543,40 @@ class HPUMambaMixer2(MambaMixer2):
 
         # Process decode requests
         if has_decode:
+            # Speculative decoding verifies up to 1 + num_spec tokens per
+            # request (rows are request-major), and the drafts the rejection
+            # sampler drops must not survive in the recurrent state. The runner
+            # provides the spec indices for every decode step then, also for
+            # steps without drafts, since the next state slot depends on how
+            # many tokens the previous step accepted.
+            use_spec_decode = spec_store_indices is not None
+            assert use_spec_decode or self.num_spec == 0, \
+                "speculative decoding requires the mamba_spec_* decode metadata"
+
             # 2. Convolution sequence transformation
-            hidden_states_B_C = granite_causal_conv1d_update(
-                hidden_states_B_C,
-                conv_state,
-                self.conv_weights,
-                self.conv1d.bias,
-                self.activation,
-                load_cache_indices=load_indices_tensor,
-                store_cache_indices=store_indices_tensor,
-                query_start_loc=query_start_loc_p,
-            )
+            if use_spec_decode:
+                hidden_states_B_C = granite_causal_conv1d_update_spec(
+                    hidden_states_B_C,
+                    conv_state,
+                    self.conv_weights,
+                    self.conv1d.bias,
+                    self.activation,
+                    conv_state_indices=store_indices_tensor,
+                    history_offsets=spec_conv_offsets,
+                    num_tokens=spec_store_indices.size(-1),
+                    load_state_indices=load_indices_tensor,
+                )
+            else:
+                hidden_states_B_C = granite_causal_conv1d_update(
+                    hidden_states_B_C,
+                    conv_state,
+                    self.conv_weights,
+                    self.conv1d.bias,
+                    self.activation,
+                    load_cache_indices=load_indices_tensor,
+                    store_cache_indices=store_indices_tensor,
+                    query_start_loc=query_start_loc_p,
+                )
 
             hidden_states_d, B_d, C_d = self.split_hidden_states_B_C_fn(hidden_states_B_C)
 
@@ -507,19 +594,35 @@ class HPUMambaMixer2(MambaMixer2):
             # - mamba_cache_params.ssm_state's slots will be selected
             #   using state_indices_tensor
             # NOTE: final output is an in-place update of out tensor
-            hpu_selective_state_update = get_selective_state_update_impl()
-            hpu_selective_state_update(
-                ssm_state,
-                hidden_states_d,
-                dt,
-                A_d,
-                B_d,
-                C_d,
-                D_d,
-                z=None,
-                dt_bias=dt_bias,
-                dt_softplus=True,
-                state_batch_indices=load_indices_tensor,
-                dst_state_batch_indices=store_indices_tensor,
-                out=output.view(output.shape[0], -1, self.head_dim),
-            )
+            if use_spec_decode:
+                selective_state_update_spec(
+                    ssm_state,
+                    hidden_states_d,
+                    dt,
+                    A_d,
+                    B_d,
+                    C_d,
+                    D_d,
+                    dt_bias,
+                    True,
+                    spec_load_indices,
+                    spec_store_indices,
+                    out=output.view(output.shape[0], -1, self.head_dim),
+                )
+            else:
+                hpu_selective_state_update = get_selective_state_update_impl()
+                hpu_selective_state_update(
+                    ssm_state,
+                    hidden_states_d,
+                    dt,
+                    A_d,
+                    B_d,
+                    C_d,
+                    D_d,
+                    z=None,
+                    dt_bias=dt_bias,
+                    dt_softplus=True,
+                    state_batch_indices=load_indices_tensor,
+                    dst_state_batch_indices=store_indices_tensor,
+                    out=output.view(output.shape[0], -1, self.head_dim),
+                )

@@ -11,7 +11,7 @@ import torch.nn.functional as F
 import math
 import habana_frameworks.torch.core as htcore
 from vllm_gaudi.extension.runtime import get_config
-from vllm_gaudi.extension.utils import get_kv_fetch_extra_args
+from vllm_gaudi.extension.utils import FP8Matmul, get_kv_fetch_extra_args
 from vllm_gaudi.extension.scales import ConvertScaleToHwAligned
 import vllm.model_executor.layers.quantization as vllm_quant
 import habana_frameworks.torch.utils.experimental as htexp
@@ -61,6 +61,9 @@ def _as_activation_str(activation):
     """Normalize activation to string for HPU custom op."""
     if isinstance(activation, MoEActivation):
         activation = activation.value
+    if activation == "situ":
+        from vllm_gaudi.ops.hpu_situ_moe import situ_fused_alias
+        return situ_fused_alias() or activation
     return _MOE_ACTIVATION_ALIASES.get(activation, activation)
 
 
@@ -154,7 +157,13 @@ def pipelined_pa(attn, value, block_bias, block_groups, block_mapping, sink, bat
             block_adjustment = block_adjustment.to(value.dtype)
         sum_adjusted = block_sums.mul(block_adjustment)
 
-        # Sum block's sums that belongs to the same sequences
+        # Sum block's sums that belongs to the same sequences.
+        # With an FP8 KV cache the b2b ops are unit-scale FP8Matmul, which would cast these softmax
+        # denominators to FP8. On Gaudi2 that corrupts batched decode, so keep this reduction in the native dtype.
+        if isinstance(block2batch_matmul_op, FP8Matmul):
+            block2batch_matmul_op = torch.matmul
+        if isinstance(batch2block_matmul_op, FP8Matmul):
+            batch2block_matmul_op = torch.matmul
         group_sum_adjusted = block2batch(sum_adjusted, block_mapping, block2batch_matmul_op)
         group_sum_adjusted = batch2block(group_sum_adjusted, block_mapping, batch2block_matmul_op)
         sum_adjusted = sum_adjusted.view(*adjustment_target_shape)
@@ -188,7 +197,7 @@ def flat_pa_mla(query, key_cache, value_cache, block_list, block_mapping, block_
 
     key = key.transpose(1, 2)
     value = value.transpose(1, 2)
-    block_bias = block_bias.view(key.size(0), 1, 1, -1)
+    block_bias = block_bias.unsqueeze(1).unsqueeze(2)
     if kv_heads != q_heads:
         block_bias = block_bias.unsqueeze(1)
         query = query.unflatten(1, (kv_heads, -1))
@@ -240,12 +249,18 @@ def flat_pa(query, key_cache, value_cache, block_list, block_mapping, block_bias
                           **get_kv_fetch_extra_args(blocks=block_list, scales=k_scales_uf)).transpose(1, 2)
     value = values_fetch_func(value_cache.unflatten(0, (-1, block_size)),
                               **get_kv_fetch_extra_args(blocks=block_list, scales=v_scales_uf)).transpose(1, 2)
-    block_bias = block_bias.view(key.size(0), 1, 1, -1)
+    block_bias = block_bias.unsqueeze(1).unsqueeze(2)
     sink = None
     if sinks is not None:
         sinks = sinks.reshape(sinks.shape[0], 1)
         sink = sinks.reshape(1, sinks.shape[0], 1, sinks.shape[1])
         sink = sink.expand(query.shape[0], -1, query.shape[-2], -1)
+        # pipelined_pa adds exp(sink) to the partial sum of every block. Give each block
+        # sink - log(n), with n the number of blocks of its sequence, so that the merged
+        # sum holds exactly one exp(sink). Padding blocks map to no sequence and get n = 1.
+        mapping = block_mapping.float()
+        blocks_per_seq = torch.matmul(mapping, mapping.sum(0, keepdim=True).t()).clamp(min=1.0)
+        sink = (sink.float() - torch.log(blocks_per_seq).view(-1, 1, 1, 1)).to(sinks.dtype)
         if kv_heads != q_heads:
             sink = sink.unflatten(1, (kv_heads, -1))
     if kv_heads != q_heads:
@@ -391,6 +406,49 @@ def _naive_prompt_attention(query: torch.Tensor,
 
 USING_INC = os.getenv("QUANT_CONFIG") is not None
 
+# FusedSDPA indexes each q x kv plane of the attention bias with a 32-bit signed byte offset, so at
+# 2**31 bytes the offset wraps and the forward silently returns NaN instead of raising. Measured on
+# Gaudi3: a [1, 1, 8192, 130944] bf16 plane (2,145,386,496 B) is clean, [1, 1, 8192, 131072] (2**31 B)
+# is not. The offset resets per plane, so batch size does not enter (a bs=2 tensor of 2.02 GiB whose
+# planes are 1.01 GiB each runs clean).
+_FSDPA_PLANE_MAX_BYTES = 2**31
+
+
+def _fsdpa_num_q_tiles(attn_bias: Optional[torch.Tensor]) -> int:
+    """Number of query tiles that keep each indexed q x kv plane under _FSDPA_PLANE_MAX_BYTES.
+
+    Returns 1 (no tiling) when enable_fsdpa_q_tiling is off or the plane already fits, so shapes
+    that are not at risk keep taking a byte-identical path through the kernel.
+
+    The overflow is a signed-int32 byte offset the kernel forms while striding the bias plane, so
+    the limit is byte-based on the bias's own element size and independent of the softmax precision
+    (fp32 softmax upcasts internally but still strides the 2 B/elem bias -- confirmed no overflow at
+    a 1.06 GiB bf16 plane under fp32 softmax).
+    """
+    if attn_bias is None or not get_config().enable_fsdpa_q_tiling:
+        return 1
+    plane_elem_bytes = attn_bias.element_size()
+    # bias is [bs, 1, q_len, kv_len]; the kernel indexes one q_len x kv_len plane at a time.
+    q_len = attn_bias.size(-2)
+    kv_len = attn_bias.size(-1)
+    plane_bytes = q_len * kv_len * plane_elem_bytes
+    if plane_bytes < _FSDPA_PLANE_MAX_BYTES or q_len <= 1:
+        return 1
+    # tiling splits q_len, so the cost per query row is fixed.
+    row_bytes = plane_bytes // q_len
+    num_tiles = math.ceil(plane_bytes / _FSDPA_PLANE_MAX_BYTES)
+    # Guard the rounding: ceil(q_len / num_tiles) can exceed the even split, so confirm the
+    # resulting tile really fits and grow the count if it does not.
+    while num_tiles < q_len and math.ceil(q_len / num_tiles) * row_bytes >= _FSDPA_PLANE_MAX_BYTES:
+        num_tiles += 1
+
+    # logger.warning(
+    #     "Q-tiling FusedSDPA prompt attention: bias %s indexed plane is %d bytes (%dB/elem, "
+    #     ">= %d, the 32-bit FusedSDPA limit); splitting the query dim into %d tiles.",
+    #     tuple(attn_bias.shape), plane_bytes, plane_elem_bytes, _FSDPA_PLANE_MAX_BYTES, num_tiles)
+
+    return num_tiles
+
 
 def _fsdpa_prompt_attention(query: torch.Tensor,
                             key: torch.Tensor,
@@ -421,18 +479,40 @@ def _fsdpa_prompt_attention(query: torch.Tensor,
         is_causal = False
         valid_seq_lengths = None
 
-    args = [
-        query, key, value, attn_bias, 0.0, is_causal, scale, softmax_mode, recompute_mode, valid_seq_lengths,
-        padding_side
-    ]
-    if sinks is not None:
-        args += [window_size] if window_size else [None]
+    def call_fsdpa(q, bias):
+        args = [
+            q, key, value, bias, 0.0, is_causal, scale, softmax_mode, recompute_mode, valid_seq_lengths, padding_side
+        ]
+        if sinks is not None:
+            args += [window_size] if window_size else [None]
+        else:
+            args += [window_size] if window_size else []
+        # use sinks in fsdpa
+        if sinks is not None:
+            args += [sinks]
+        return fsdpa_op(*args)
+
+    # The kernel overflows a signed-int32 *byte* offset while striding the bias plane, so the limit
+    # tracks the bias element size regardless of softmax precision (fp32 softmax upcasts internally
+    # but still strides the 2 B/elem bias). No fp32 special-casing needed.
+    num_q_tiles = _fsdpa_num_q_tiles(attn_bias)
+    # Without a bias there is no plane to tile; _fsdpa_num_q_tiles already returns 1 for that case.
+    if attn_bias is None or num_q_tiles == 1:
+        attn_weights = call_fsdpa(query, attn_bias)
     else:
-        args += [window_size] if window_size else []
-    # use sinks in fsdpa
-    if sinks is not None:
-        args += [sinks]
-    attn_weights = fsdpa_op(*args)
+        # Attention rows are independent: a query tile attends to the full K/V, so its softmax is
+        # already complete and the tiles simply concatenate. No online rescaling is needed, unlike
+        # the KV chunking done by SlicedFusedSDPA. The explicit bias carries the causal structure,
+        # so each tile only needs the matching rows of it.
+        q_len = query.size(-2)
+        tile = math.ceil(q_len / num_q_tiles)
+        tiles = []
+        for start in range(0, q_len, tile):
+            end = min(start + tile, q_len)
+            # Views, not copies: the bias slice is already contiguous (the trailing dim is whole),
+            # and the untiled path likewise hands the kernel a transposed, non-contiguous query.
+            tiles.append(call_fsdpa(query[..., start:end, :], attn_bias[..., start:end, :]))
+        attn_weights = torch.cat(tiles, dim=-2)
 
     attn_weights = attn_weights.transpose(1, 2)
     if sinks is not None:
@@ -1264,6 +1344,12 @@ class VllmMixtureOfExpertsOpFP8PerChannel(VllmMixtureOfExpertsOpBase):
         self.w2_list = torch.nn.ModuleList([MoeFP8Matmul() for _ in range(num_experts)])
         self.w13_input_scale = None
         self.w2_input_scale = None
+        # Gated experts (act(gate) * up over a 2*I w13) are the default. Non-gated
+        # experts (y = w2(act(w1 x)) over a single I-wide w13, e.g. Nemotron-H's
+        # squared-ReLU) set this False so forward() tells the fused kernel to skip
+        # its gate split+multiply. Set from layer.moe_config.is_act_and_mul at
+        # build time in process_weights_after_loading.
+        self.is_gated = True
 
         # cached views to avoid rebuilding lists every forward
         self._cached_w13_views = None
@@ -1300,6 +1386,11 @@ class VllmMixtureOfExpertsOpFP8PerChannel(VllmMixtureOfExpertsOpBase):
         tokens_num, _ = x.shape
         activation = _as_activation_str(activation)
         kwargs = self._get_extra_kwargs(tokens_num)
+        # Non-gated experts tell the fused kernel to skip the gate split+multiply.
+        # Added only when non-gated so gated layers pass the exact kwargs they did
+        # before and stay compatible with Habana runtimes predating the arg.
+        if not self.is_gated:
+            kwargs["is_gated"] = False
 
         if self._cached_w13_views is None or self._cached_w2_views is None:
             self._cache_weight_lists()
@@ -1309,40 +1400,45 @@ class VllmMixtureOfExpertsOpFP8PerChannel(VllmMixtureOfExpertsOpBase):
         w13_weight_scale = self._cached_w13_scale_views
         w2_weight_scale = self._cached_w2_scale_views
 
+        # Call the overloads by name. The overload packet tries other overloads first,
+        # and a mismatch on a tensor argument (e.g. a float d_scale_hidden_states) formats
+        # that tensor into the error message, which forces a device sync on every call.
         if self.w13_input_scale is None:
             x_fp8, x_scale = dynamic_quant(x)
-            final_hidden_states = torch.ops.hpu.mixture_of_experts(hidden_states=x_fp8,
-                                                                   expert_routing_table=topk_ids.to(torch.int64),
-                                                                   router_weights=topk_weights.to(x.dtype),
-                                                                   w12=w13_list,
-                                                                   w3=w2_list,
-                                                                   d_scale_hidden_states=x_scale,
-                                                                   d_scale_w12=w13_weight_scale,
-                                                                   d_scale_w3=w2_weight_scale,
-                                                                   permuted_weights=permuted_weights,
-                                                                   activation=activation,
-                                                                   experts_min=self.experts_min,
-                                                                   experts_max=self.experts_max,
-                                                                   **kwargs)
+            final_hidden_states = torch.ops.hpu.mixture_of_experts.fp8_fused_weights_dynamic(
+                hidden_states=x_fp8,
+                expert_routing_table=topk_ids.to(torch.int64),
+                router_weights=topk_weights.to(x.dtype),
+                w12=w13_list,
+                w3=w2_list,
+                d_scale_hidden_states=x_scale,
+                d_scale_w12=w13_weight_scale,
+                d_scale_w3=w2_weight_scale,
+                permuted_weights=permuted_weights,
+                activation=activation,
+                experts_min=self.experts_min,
+                experts_max=self.experts_max,
+                **kwargs)
         else:
             x_scale = self.w13_input_scale.data
             # w2_input_scale should be List[Tensor] when static and fused
             w2_input_scale = [self.w2_input_scale[i] for i in range(self.num_experts)]
             x_fp8 = torch.ops.hpu.cast_to_fp8_v2(x, 1.0 / x_scale, False, False, torch.float8_e4m3fn)[0]
-            final_hidden_states = torch.ops.hpu.mixture_of_experts(hidden_states=x_fp8,
-                                                                   expert_routing_table=topk_ids.to(torch.int64),
-                                                                   router_weights=topk_weights.to(x.dtype),
-                                                                   w12=w13_list,
-                                                                   w3=w2_list,
-                                                                   d_scale_hidden_states=x_scale,
-                                                                   d_scale_intermediate_hidden_states=w2_input_scale,
-                                                                   d_scale_w12=w13_weight_scale,
-                                                                   d_scale_w3=w2_weight_scale,
-                                                                   permuted_weights=permuted_weights,
-                                                                   activation=activation,
-                                                                   experts_min=self.experts_min,
-                                                                   experts_max=self.experts_max,
-                                                                   **kwargs)
+            final_hidden_states = torch.ops.hpu.mixture_of_experts.fp8_fused_weights(
+                hidden_states=x_fp8,
+                expert_routing_table=topk_ids.to(torch.int64),
+                router_weights=topk_weights.to(x.dtype),
+                w12=w13_list,
+                w3=w2_list,
+                d_scale_hidden_states=x_scale,
+                d_scale_intermediate_hidden_states=w2_input_scale,
+                d_scale_w12=w13_weight_scale,
+                d_scale_w3=w2_weight_scale,
+                permuted_weights=permuted_weights,
+                activation=activation,
+                experts_min=self.experts_min,
+                experts_max=self.experts_max,
+                **kwargs)
 
         return final_hidden_states
 
@@ -1481,10 +1577,70 @@ class MoeWNA16Matmul(torch.nn.Module):
         raise NotImplementedError()
 
 
-class VllmMixtureOfExpertsOpWNA16(torch.nn.Module):
-    """ Mixture of Experts for compressed int4 WNA16 """
+# Schema of int4_fused_weights once found. A miss is not cached: a lookup made
+# before the bridge registered its ops must not disable the native int4 path for
+# the rest of the process.
+_CACHED_INT4_MOE_SCHEMA = None
 
-    def __init__(self, num_experts: int, experts_min: int = 0, experts_max: int = 8):
+
+def _int4_moe_schema():
+    """Schema of the bridge's int4_fused_weights overload, or None if it has none."""
+    global _CACHED_INT4_MOE_SCHEMA
+    if _CACHED_INT4_MOE_SCHEMA is None:
+        try:
+            _CACHED_INT4_MOE_SCHEMA = torch.ops.hpu.mixture_of_experts.int4_fused_weights._schema
+        except (AttributeError, RuntimeError):
+            # Bridge predates the int4_fused_weights overload altogether.
+            return None
+    return _CACHED_INT4_MOE_SCHEMA
+
+
+def int4_moe_native_available() -> bool:
+    """Whether this bridge provides mixture_of_experts.int4_fused_weights at all."""
+    return _int4_moe_schema() is not None
+
+
+def int4_moe_supports_non_gated() -> bool:
+    """Whether the bridge's int4_fused_weights overload takes is_gated.
+
+    Without it the int4 kernel is gated-only, and non-gated experts need w1
+    mirrored into w3 (see HPUCompressedTensorsWNA16MoEMethod._mirror_w1_into_w3).
+    """
+    schema = _int4_moe_schema()
+    return schema is not None and any(arg.name == "is_gated" for arg in schema.arguments)
+
+
+# compressed-tensors stores 4-bit codes as uint4b8 (value + 8), while
+# int4_fused_weights reads signed two's-complement nibbles. (c - 8) & 0xF == c ^ 8
+# for 4 bits, so a whole int32-packed word converts with one XOR by 0x88888888.
+_UINT4B8_TO_INT4_XOR = -2004318072  # 0x88888888 as a signed int32
+
+
+def rebias_uint4b8_to_int4_(packed: torch.Tensor) -> torch.Tensor:
+    """In place: int32-packed uint4b8 codes -> signed int4 nibbles (self-inverse)."""
+    # The bridge keeps an int scalar exact (int64/double, never float32) and
+    # caches its device copy, so no mask tensor is built per call. no_grad lets
+    # callers pass the Parameter itself instead of its .data.
+    with torch.no_grad():
+        return packed.bitwise_xor_(_UINT4B8_TO_INT4_XOR)
+
+
+class VllmMixtureOfExpertsOpWNA16(torch.nn.Module):
+    """ Mixture of Experts for compressed int4 WNA16
+
+    Two execution paths, selected by the quant method:
+
+    * native_int4=False: reconstruct every local expert with
+      convert_from_uint4 and call the bf16 .fused_weights overload. The
+      only option for checkpoints with g_idx.
+
+    * native_int4=True: pass the packed int4 straight to
+      .int4_fused_weights overload, so nothing is dequantized. Requires the codes
+      rebiased to signed nibbles, which the quant method does once at load.
+      Only this path can run non-gated experts natively (is_gated=False).
+    """
+
+    def __init__(self, num_experts: int, experts_min: int = 0, experts_max: int = 8, native_int4: bool = False):
         super().__init__()
         self.w13_list = torch.nn.ModuleList([MoeWNA16Matmul() for _ in range(num_experts)])
         self.w2_list = torch.nn.ModuleList([MoeWNA16Matmul() for _ in range(num_experts)])
@@ -1492,6 +1648,16 @@ class VllmMixtureOfExpertsOpWNA16(torch.nn.Module):
         self.num_experts = num_experts
         self.experts_min = experts_min
         self.experts_max = experts_max
+        self.native_int4 = native_int4
+        # False makes the int4 kernel skip the gate split+multiply, for non-gated
+        # experts whose w13 is the single I-wide up-projection. Set by the quant
+        # method; gated layers keep True and their kernel call is unchanged.
+        self.is_gated = True
+        # Set once the packed codes were rebiased to signed nibbles for the int4
+        # kernel. convert_from_uint4 would then decode them wrongly, so the bf16
+        # dequant path must refuse to run.
+        self.codes_signed = False
+        self._cached_int4: Optional[tuple] = None
         if MAX_EXPERTS_PER_SLICE > 0:
             max_expert_per_slice = MAX_EXPERTS_PER_SLICE
         else:
@@ -1499,6 +1665,133 @@ class VllmMixtureOfExpertsOpWNA16(torch.nn.Module):
         self.moe_n_slice = 1 if self.num_experts <= max_expert_per_slice \
                 else self.num_experts // max_expert_per_slice
         self.num_expert_per_group = self.num_experts // self.moe_n_slice
+
+    def supports_native_int4(self) -> tuple[bool, str]:
+        """Whether these weights can be fed to int4_fused_weights on this runtime.
+
+        Must hold before the quant method rebiases the codes: after that only the
+        int4 kernel can read them.
+        """
+
+        if not int4_moe_native_available():
+            return False, "this Habana PyTorch bridge has no mixture_of_experts.int4_fused_weights overload"
+        # The overload takes no g_idx, so activation reordering cannot be
+        # expressed. Silently dropping g_idx would corrupt output, so refuse.
+        for name, mods in (("w13", self.w13_list), ("w2", self.w2_list)):
+            if any(getattr(m, "g_idx", None) is not None for m in mods):
+                return False, (f"{name} has g_idx set (actorder); int4_fused_weights has no g_idx argument")
+        return True, ""
+
+    def bind_expert_weights(self, layer: torch.nn.Module, with_g_idx: Optional[bool] = None) -> None:
+        """(Re)point every per-expert tensor at the layer's registered Parameters.
+
+        The per-expert tensors are plain-attribute views into the layer's stacked
+        Parameters (w13_weight_packed, w13_weight_scale, ...), so all experts share
+        one storage per Parameter. nn.Module.to() moves only the Parameters: after a
+        CPU-first or INC load the views still point at the old storage, and the
+        model runner's stray-tensor sweep would copy each of them to the device
+        separately, a second full copy of the expert weights. Re-slicing them from
+        the (moved) Parameters keeps a single copy.
+
+        with_g_idx=None keeps whatever was bound before.
+        """
+        if with_g_idx is None:
+            with_g_idx = any(getattr(m, "g_idx", None) is not None for m in self.w13_list)
+        for expert_id in range(self.num_experts):
+            w13, w2 = self.w13_list[expert_id], self.w2_list[expert_id]
+            w13.set_weight_packed(layer.w13_weight_packed.data[expert_id])
+            w2.set_weight_packed(layer.w2_weight_packed.data[expert_id])
+            w13.set_weight_scale(layer.w13_weight_scale.data[expert_id])
+            w2.set_weight_scale(layer.w2_weight_scale.data[expert_id])
+            w13.set_zero_point(layer.w13_zero_point.data)
+            w2.set_zero_point(layer.w2_zero_point.data)
+            if with_g_idx:
+                w13.set_g_idx(layer.w13_weight_g_idx.data[expert_id])
+                w2.set_g_idx(layer.w2_weight_g_idx.data[expert_id])
+        # Rebuild from the views just bound, never from stale ones.
+        self._cached_int4 = None
+        if self.native_int4:
+            self._cache_weight_lists()
+
+    def expert_weights_stale(self, layer: torch.nn.Module) -> bool:
+        """Whether the per-expert views no longer alias the layer's Parameters."""
+
+        def _storage_id(t: torch.Tensor) -> int:
+            try:
+                return t.untyped_storage().data_ptr()
+            except Exception:
+                return t.data_ptr()
+
+        view = getattr(self.w13_list[0], "weight_packed", None) if self.num_experts else None
+        param = getattr(layer, "w13_weight_packed", None)
+        if not isinstance(view, torch.Tensor) or not isinstance(param, torch.Tensor):
+            return False
+        return _storage_id(view) != _storage_id(param)
+
+    def _apply(self, fn, *args, **kwargs):
+        # A device/dtype migration must not leave the cache pinning the tensors it
+        # held before: they would stay alive next to the migrated copies (the
+        # expert weights twice on the device) and feed stale weights to the
+        # kernel. Drop it; bind_expert_weights rebuilds it once the per-expert
+        # views point at the migrated Parameters (the model runner does that).
+        self._cached_int4 = None
+        return super()._apply(fn, *args, **kwargs)
+
+    def _cache_weight_lists(self) -> None:
+        """Freeze the per-expert packed-weight and scale tuples for the int4 path."""
+
+        self._cached_int4 = (
+            tuple(m.weight_packed for m in self.w13_list),
+            tuple(m.weight_packed for m in self.w2_list),
+            tuple(m.weight_scale for m in self.w13_list),
+            tuple(m.weight_scale for m in self.w2_list),
+        )
+
+    def _forward_native_int4(self, x, topk_ids, topk_weights, permuted_weights, activation):
+        """No dequantization: packed int4 goes straight to the fused kernel."""
+
+        if self._cached_int4 is None:
+            self._cache_weight_lists()
+        w13_p, w2_p, w13_s, w2_s = self._cached_int4
+        # Passed only when non-gated, so gated layers keep working on bridges
+        # whose int4_fused_weights has no is_gated argument.
+        extra = {} if self.is_gated else {"is_gated": False}
+
+        def call(lo, hi, sl):
+            return torch.ops.hpu.mixture_of_experts.int4_fused_weights(
+                hidden_states=x,
+                expert_routing_table=topk_ids,
+                router_weights=topk_weights,
+                w12=list(w13_p[sl]),
+                w3=list(w2_p[sl]),
+                d_scale_w12=list(w13_s[sl]),
+                d_scale_w3=list(w2_s[sl]),
+                # No zero point: symmetric int4 needs none once the codes are
+                # signed, and the overload rejects a packed int32 one.
+                zero_point_w12=None,
+                zero_point_w3=None,
+                # Everything below is keyword-only in this overload's schema.
+                permuted_weights=permuted_weights,
+                activation=activation,
+                experts_min=lo,
+                experts_max=hi,
+                # Codes are read as signed int4 nibbles, not compressed-tensors'
+                # uint4b8 (value + 8) -- hence the rebias at load.
+                is_signed=True,
+                **extra,
+            )
+
+        if self.moe_n_slice == 1:
+            return call(self.experts_min, self.experts_max, slice(None))
+
+        final_hidden_states = None
+        for i in range(self.moe_n_slice):
+            sl = slice(i * self.num_expert_per_group, (i + 1) * self.num_expert_per_group)
+            min_expert = self.experts_min + i * self.num_expert_per_group
+            slice_out = call(min_expert, min_expert + self.num_expert_per_group - 1, sl)
+            htorch.core.mark_step()
+            final_hidden_states = slice_out if i == 0 else final_hidden_states + slice_out
+        return final_hidden_states
 
     def forward(
         self,
@@ -1509,6 +1802,13 @@ class VllmMixtureOfExpertsOpWNA16(torch.nn.Module):
         activation="silu",
     ):
         activation = _as_activation_str(activation)
+
+        if self.native_int4:
+            return self._forward_native_int4(x, topk_ids, topk_weights, permuted_weights, activation)
+        if self.codes_signed:
+            raise RuntimeError("WNA16 MoE: the packed weights were rebiased to signed int4 for int4_fused_weights; "
+                               "the bf16 dequantization path would decode them wrongly.")
+
         w13_list = []
         w2_list = []
         for j in range(self.num_experts):
@@ -1548,6 +1848,225 @@ class VllmMixtureOfExpertsOpWNA16(torch.nn.Module):
             else:
                 final_hidden_states += slice_final_hidden_states
         return final_hidden_states
+
+
+# MXFP4 MoE op calls of VllmMixtureOfExpertsOpMXFP4. The ops only run in graph mode: an eager caller wraps them in
+# torch.compile, a caller inside a compiled region traces them into its graph (see _get_compiled_forward).
+def _mxfp4_bias_fused_fwd(hidden_states, expert_routing_table, router_weights, w12_list, w3_list, w12_bias, w3_bias,
+                          d_scale_w12, d_scale_w3, block_size, experts_min, experts_max, chunk_size, total_experts,
+                          alpha, limit):
+    return torch.ops.hpu.mixture_of_experts.bias_mxfp4_fused_weights(
+        hidden_states,
+        expert_routing_table,
+        router_weights,
+        w12_list,
+        w3_list,
+        w12_bias,
+        w3_bias,
+        d_scale_w12,
+        d_scale_w3,
+        block_size=block_size,
+        permuted_weights=True,
+        experts_min=experts_min,
+        experts_max=experts_max,
+        is_fp4=True,
+        chunk_size=chunk_size,
+        total_experts=total_experts,
+        alpha=alpha,
+        limit=limit,
+    )
+
+
+def _mxfp4_fused_fwd(hidden_states, expert_routing_table, router_weights, w12_list, w3_list, d_scale_w12, d_scale_w3,
+                     block_size, activation, experts_min, experts_max, chunk_size, total_experts):
+    return torch.ops.hpu.mixture_of_experts.mxfp4_fused_weights(
+        hidden_states,
+        expert_routing_table,
+        router_weights,
+        w12_list,
+        w3_list,
+        d_scale_w12,
+        d_scale_w3,
+        block_size=block_size,
+        permuted_weights=True,
+        activation=activation,
+        experts_min=experts_min,
+        experts_max=experts_max,
+        is_fp4=True,
+        chunk_size=chunk_size,
+        total_experts=total_experts,
+    )
+
+
+class MoeMXFP4Matmul(torch.nn.Module):
+    """Weight holder for packed MXFP4 weights + E8M0 scales (+ optional bias)."""
+
+    def __init__(self):
+        super().__init__()
+        self.bias = None
+
+    def set_weight(self, w: torch.Tensor):
+        """w: packed uint8 tensor, shape (rows, ceil(cols/2))."""
+        self.weight = w
+
+    def set_scale(self, s: torch.Tensor):
+        """s: uint8 E8M0 scale tensor, shape (rows, ceil(cols/32))."""
+        self.scale = s
+
+    def set_bias(self, b: torch.Tensor):
+        """b: bf16 per-expert bias (GPT-OSS SwiGLU-OAI), shape (out_features,)."""
+        self.bias = b
+
+
+_mxfp4_moe_op_logged = False
+
+
+def _log_mxfp4_moe_op_once(in_graph_call: bool) -> None:
+    """Log once per process whether the Kimi-K3 in-graph call gate is on for the MXFP4 MoE op."""
+    global _mxfp4_moe_op_logged
+    if not _mxfp4_moe_op_logged:
+        _mxfp4_moe_op_logged = True
+        # vLLM installs handlers on the "vllm" logger tree only, so the logger must live under it.
+        logging.getLogger("vllm.gaudi.kimi_patches").debug(
+            "VllmMixtureOfExpertsOpMXFP4 built (first layer in this process): in_graph_call=%s", in_graph_call)
+
+
+class VllmMixtureOfExpertsOpMXFP4(VllmMixtureOfExpertsOpBase):
+    """Native MXFP4 MOE op using torch.ops.hpu.mixture_of_experts.mxfp4_fused_weights.
+
+    Weights are stored in packed uint8 MXFP4 format (2 FP4 E2M1 values per byte)
+    with uint8 E8M0 scales (one per group of 32 elements). The native TPC kernel
+    performs dequantization on-the-fly during the MOE computation.
+
+    IMPORTANT: The mxfp4 ops have frontend_blocklist: [eager], meaning they can
+    only execute through the graph compilation path (torch.compile with hpu_backend).
+    The forward() method is decorated accordingly.
+    """
+
+    def __init__(self,
+                 global_num_experts: int,
+                 num_total_experts: int,
+                 experts_min: int = 0,
+                 experts_max: int = 8,
+                 block_size: int = 32,
+                 has_bias: bool = False,
+                 alpha: float = 1.702,
+                 limit: float = 7.0,
+                 dispatch_fn: Callable[[torch.Tensor], torch.Tensor] = None,
+                 in_graph_call: bool = False):
+        super().__init__(global_num_experts, num_total_experts, experts_min, experts_max, None, dispatch_fn)
+        self.block_size = block_size
+        # Set for Kimi-K3 layers only: inside a compiled region call the op directly (see _get_compiled_forward).
+        self.in_graph_call = in_graph_call
+        if in_graph_call:
+            _log_mxfp4_moe_op_once(in_graph_call)
+        # GPT-OSS SwiGLU-OAI: per-expert bias on both projections + alpha/limit.
+        # When has_bias is set, the op applies gpt_swiglu (clamp ±limit, alpha-silu)
+        # internally and the "activation" string is ignored.
+        self.has_bias = has_bias
+        self.alpha = alpha
+        self.limit = limit
+        self.w13_list = torch.nn.ModuleList([MoeMXFP4Matmul() for _ in range(num_total_experts)])
+        self.w2_list = torch.nn.ModuleList([MoeMXFP4Matmul() for _ in range(num_total_experts)])
+
+        self._cached_w13_views = None
+        self._cached_w2_views = None
+        self._cached_w13_scale_views = None
+        self._cached_w2_scale_views = None
+        self._cached_w13_bias_views = None
+        self._cached_w2_bias_views = None
+        self._compiled_forward = None
+
+    def _cache_weight_lists(self):
+        experts_range = range(self.num_experts)
+        self._cached_w13_views = tuple(self.w13_list[i].weight for i in experts_range)
+        self._cached_w2_views = tuple(self.w2_list[i].weight for i in experts_range)
+        self._cached_w13_scale_views = tuple(self.w13_list[i].scale for i in experts_range)
+        self._cached_w2_scale_views = tuple(self.w2_list[i].scale for i in experts_range)
+        if self.has_bias:
+            self._cached_w13_bias_views = tuple(self.w13_list[i].bias for i in experts_range)
+            self._cached_w2_bias_views = tuple(self.w2_list[i].bias for i in experts_range)
+        else:
+            self._cached_w13_bias_views = None
+            self._cached_w2_bias_views = None
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys,
+                              error_msgs):
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys,
+                                      error_msgs)
+        self._cache_weight_lists()
+
+    def _apply(self, fn):
+        ret = super()._apply(fn)
+        self._cache_weight_lists()
+        return ret
+
+    def _get_compiled_forward(self):
+        # Kimi-K3 (in_graph_call): inside a compiled region call the op directly. Building the nested torch.compile
+        # wrapper there is a graph break ('torch.compile call with > 1 args'), and Dynamo keeps the frames split at
+        # that break for every layer traced before the wrapper existed, even after it is cached. Other models keep
+        # the upstream behaviour (nested wrapper), which is faster for them.
+        if self.in_graph_call and torch.compiler.is_compiling():
+            return _mxfp4_bias_fused_fwd if self.has_bias else _mxfp4_fused_fwd
+        if self._compiled_forward is None:
+            fwd = _mxfp4_bias_fused_fwd if self.has_bias else _mxfp4_fused_fwd
+            self._compiled_forward = torch.compile(fwd, backend="hpu_backend")
+        return self._compiled_forward
+
+    def forward(self, hidden_states, expert_routing_table, router_weights, permuted_weights=True, activation="silu"):
+        tokens_num, _ = hidden_states.shape
+        activation = _as_activation_str(activation)
+        kwargs = self._get_extra_kwargs(tokens_num)
+        chunk_size = kwargs.get("chunk_size", 0)
+        total_experts = kwargs.get("total_experts", 0)
+
+        if self._cached_w13_views is None or self._cached_w2_views is None:
+            self._cache_weight_lists()
+
+        w13_list = self._cached_w13_views
+        w2_list = self._cached_w2_views
+        w13_scale = self._cached_w13_scale_views
+        w2_scale = self._cached_w2_scale_views
+
+        # expert_routing_table must be int32 for the mxfp4 op
+        if expert_routing_table.dtype != torch.int32:
+            expert_routing_table = expert_routing_table.to(torch.int32)
+
+        compiled_fwd = self._get_compiled_forward()
+        if self.has_bias:
+            return compiled_fwd(
+                hidden_states,
+                expert_routing_table,
+                router_weights,
+                w13_list,
+                w2_list,
+                self._cached_w13_bias_views,
+                self._cached_w2_bias_views,
+                w13_scale,
+                w2_scale,
+                self.block_size,
+                self.experts_min,
+                self.experts_max,
+                chunk_size,
+                total_experts,
+                self.alpha,
+                self.limit,
+            )
+        return compiled_fwd(
+            hidden_states,
+            expert_routing_table,
+            router_weights,
+            w13_list,
+            w2_list,
+            w13_scale,
+            w2_scale,
+            self.block_size,
+            activation,
+            self.experts_min,
+            self.experts_max,
+            chunk_size,
+            total_experts,
+        )
 
 
 def oot_get_quantization_config(quantization: str) -> QuantizationConfig:

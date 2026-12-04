@@ -24,9 +24,14 @@ logger = init_logger()
 # implementation — useful for debugging accuracy issues.
 _USE_LEGACY_PHASE_B = os.getenv("VLLM_GDN_LEGACY_PHASE_B", "0") == "1"
 
-# Set VLLM_GDN_COMPUTE_FP32=1 to use float32 instead of bfloat16 for GDN
-# compute ops (preprocess casts, decode path, state buffers).  bf16 is
-# the default for performance; fp32 is useful for debugging accuracy.
+# Set VLLM_GDN_COMPUTE_FP32=0 to attempt bfloat16 instead of float32 for
+# GDN compute ops (preprocess casts, decode path, state buffers).  NOTE:
+# fp32 is the DEFAULT and is load-bearing for correctness: on at least
+# one GDN model line (measured: Qwen3.8-27B-FP8, TP=4), bf16 compute
+# silently corrupts output (degenerate token storm, no engine-side
+# error row).  bf16 state STORAGE (--mamba-ssm-cache-dtype) is
+# unaffected; the cliff is specific to state COMPUTE.  Do not re-enable
+# bf16 compute without a numerics analysis.
 _GDN_COMPUTE_DTYPE = torch.float32 if os.getenv("VLLM_GDN_COMPUTE_FP32", "1") == "1" else torch.bfloat16
 
 # Set VLLM_GDN_EXACT_SOLVE=1 to use exact row-by-row forward substitution
@@ -82,7 +87,8 @@ def hpu_chunk_gdr_preprocess(
     if scale is None:
         scale = k.shape[-1]**-0.5
 
-    # Compute dtype controlled by VLLM_GDN_COMPUTE_FP32 env var (default: bf16)
+    # Compute dtype controlled by VLLM_GDN_COMPUTE_FP32 env var (default:
+    # fp32 — see the env-var note above for the correctness cliff)
     qf = q.reshape(-1, H, Kdim).to(_GDN_COMPUTE_DTYPE)
     kf = k.reshape(-1, H, Kdim).to(_GDN_COMPUTE_DTYPE)
     vf = v.reshape(-1, HV, Vdim).to(_GDN_COMPUTE_DTYPE)
@@ -550,6 +556,7 @@ def hpu_fused_recurrent_gated_delta_rule(
     ssm_state_indices: torch.Tensor | None = None,
     num_accepted_tokens: torch.Tensor | None = None,
     use_qk_l2norm_in_kernel: bool = False,
+    ssm_store_indices: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """PyTorch replacement for fused_recurrent_gated_delta_rule.
 
@@ -607,11 +614,20 @@ def hpu_fused_recurrent_gated_delta_rule(
             sidx = torch.remainder(sidx_raw, num_slots)
         else:
             sidx = torch.arange(num_seqs, dtype=torch.long, device=device)
+        # Write slot: with prefix caching a decoded token that opens a new mamba
+        # block must store its state into the last-scheduled block, not the one it
+        # was read from.  Unset collapses write onto read, as before.
+        if ssm_store_indices is None:
+            sidx_store = sidx
+        else:
+            sidx_store = torch.remainder(
+                ssm_store_indices.reshape(-1).to(dtype=torch.long, device=device), final_state.shape[0])
 
         h_batch = _eager_read_state(final_state, sidx, _GDN_COMPUTE_DTYPE)
 
         # Flatten token axis.
-        # Compute dtype controlled by VLLM_GDN_COMPUTE_FP32 env var (default: bf16)
+        # Compute dtype controlled by VLLM_GDN_COMPUTE_FP32 env var (default:
+        # fp32 — see the env-var note above for the correctness cliff)
         qf = q.reshape(-1, H, Kdim).to(_GDN_COMPUTE_DTYPE)
         kf = k.reshape(-1, H, Kdim).to(_GDN_COMPUTE_DTYPE)
         vf = v.reshape(-1, HV, Vdim).to(_GDN_COMPUTE_DTYPE)
@@ -633,7 +649,7 @@ def hpu_fused_recurrent_gated_delta_rule(
         out_batch = torch.matmul(h_batch, q_s.unsqueeze(-1)).squeeze(-1)
 
         # Direct index_copy_ (no eager wrapper for this test).
-        final_state.index_copy_(0, sidx, h_batch.to(final_state.dtype))
+        final_state.index_copy_(0, sidx_store, h_batch.to(final_state.dtype))
         out_full = out_batch.to(v.dtype)
 
         out_result = out_full.unsqueeze(0) if cu_seqlens is not None else out_full.view(B, T, HV, Vdim)
@@ -816,7 +832,7 @@ def hpu_chunk_gated_delta_rule(
     requires a device-to-host sync) and constructs uniform seq_ranges
     directly.  This makes the function fully compilable with torch.compile.
     """
-    # https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/fla/ops/chunk_scaled_dot_kkt.py#L132
+    # https://github.com/vllm-project/vllm/blob/34b780fe66bdf3df173358774eb4f29f684b8368/vllm/third_party/flash_linear_attention/ops/chunk_scaled_dot_kkt.py#L149
     B, T, H, Kdim = q.shape
     _, _, HV, Vdim = v.shape
     device = q.device

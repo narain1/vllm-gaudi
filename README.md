@@ -12,19 +12,23 @@ vLLM Hardware Plugin for Intel® Gaudi®
 | <a href="https://vllm-gaudi.readthedocs.io/en/latest/index.html"><b>Documentation</b></a> | <a href="https://docs.habana.ai/en/latest/index.html"><b>Intel® Gaudi® Documentation</b></a> | <a href="https://docs.habana.ai/en/latest/PyTorch/Model_Optimization_PyTorch/Optimization_in_Training_Platform.html"><b>Optimizing Training Platform Guide</b></a> |
 </p>
 
+<p align="center">
+  <a href="https://scorecard.dev/viewer/?uri=github.com/vllm-project/vllm-gaudi"><img src="https://api.scorecard.dev/projects/github.com/vllm-project/vllm-gaudi/badge" alt="OpenSSF Scorecard"></a>
+</p>
+
 ---
 *Latest News* 🔥
-- [2026/07] Version 0.24.0 is now available, built on [vLLM 0.24.0](https://github.com/vllm-project/vllm/releases/tag/v0.24.0) and fully compatible with [Intel® Gaudi® v1.24.1](https://docs.habana.ai/en/v1.24.1/Release_Notes/GAUDI_Release_Notes.html) with PyTorch 2.11.
+- [2026/11] Version 0.33.0 is now available, built on [vLLM 0.33.0](https://github.com/vllm-project/vllm/releases/tag/v0.33.0) and fully compatible with [Intel® Gaudi® v1.24.3](https://docs.habana.ai/en/v1.24.3/Release_Notes/GAUDI_Release_Notes.html) and PyTorch 2.14.1.
 
-  This release enables the plugin on upstream vLLM 0.24.0 and adapts the Intel® Gaudi® platform to upstream changes, including the FusedMoE/MoERunner inversion, KV-connector and offloading refactors, and the Mamba/GDN rewrite. It also adds Qwen3-Next architecture support, improves FP8/INC quantization memory usage and stability, switches hybrid models to a TPC-native `causal_conv1d` update path, extends single-card model swapping to hybrid models, and strengthens security.
+  This release enables the plugin on upstream vLLM 0.33.0 and upgrades the platform to Intel® Gaudi® Software v1.24.3 with PyTorch 2.14.1. It adds an opt-in native int4 WNA16 MoE path including Nemotron-H, speeds up the DeepSeek Sparse Attention decode indexer, validates Phi-4, Phi-4-mini, Nemotron-3-Ultra W4A16, and Granite 4.1 8B, fixes output correctness for Qwen2.5-VL images, Granite 4.0-H, and structured output sampling, and adds Ubuntu 22.04 with Python 3.11 Dockerfiles. Starting with this release, only Intel® Gaudi® 3 is supported; the last release that supports Intel® Gaudi® 2 is v0.30.0. See the [release notes](docs/release_notes_v0.33.0.md) for details.
 
-- [2026/04] Version 0.19.0 is now available, built on [vLLM 0.19.0](https://github.com/vllm-project/vllm/releases/tag/v0.19.0) and fully compatible with [Intel® Gaudi® v1.24.0](https://docs.habana.ai/en/v1.24.0/Release_Notes/GAUDI_Release_Notes.html) with PyTorch 2.10.
+- [2026/10] Version 0.30.0 is now available, built on [vLLM 0.30.0](https://github.com/vllm-project/vllm/releases/tag/v0.30.0) and fully compatible with [Intel® Gaudi® v1.24.2](https://docs.habana.ai/en/v1.24.2/Release_Notes/GAUDI_Release_Notes.html) with PyTorch 2.13.
 
-  This release upgrades the platform to Intel® Gaudi® Software v1.24.0 with PyTorch 2.10. It introduces Qwen 3.5 model support, Mamba prefix caching for hybrid models, MxFP4 weight dequantization, LMCache integration, and a custom depthwise conv1d TPC kernel for MambaMixer2. Performance improvements include torch.compile-compatible online defragmentation, improved warmup time, and optimized hybrid KV cache visibility.
+  This release enables the plugin on upstream vLLM 0.30.0 and tracks upstream API changes across MoE, MLA, KV cache, quantization, and serving. It adds GLM-5.2-FP8 with DeepSeek Sparse Attention and Nemotron-H FP8 support, speeds up Qwen3.5/3.6 MoE token generation, improves Qwen3.5 GDN correctness with prefix caching, fixes RoPE accuracy for very long contexts, and adds RHEL 10.2 Dockerfiles. See the [release notes](docs/release_notes_v0.30.0.md) for details.
 
-- [2026/04] Version 0.17.1 is now available, built on [vLLM 0.17.1](https://github.com/vllm-project/vllm/releases/tag/v0.17.1) and fully compatible with [Intel® Gaudi® v1.23.0](https://docs.habana.ai/en/v1.23.0/Release_Notes/GAUDI_Release_Notes.html).
+- [2026/08] Version 0.26.0 is now available, built on [vLLM 0.26.0](https://github.com/vllm-project/vllm/releases/tag/v0.26.0) and fully compatible with [Intel® Gaudi® v1.24.1](https://docs.habana.ai/en/v1.24.1/Release_Notes/GAUDI_Release_Notes.html) with PyTorch 2.11.
 
-  This patch release backports critical fixes and improvements including MxFP4 weight loading, Granite 4.0-h calibration, prefix caching for HPUMambaMixer2, OOM crash fixes, and SDL secure error handling improvements.
+  This release enables the plugin on upstream vLLM 0.26.0 and realigns the Intel® Gaudi® platform with extensive upstream API drift across MoE/MLA, quantization, serving, attention, and the NIXL connector. It adds new model support for MiniMax-M3, the Gemma-4 family, the Kimi-K2.5 vision tower, and Qwen3-Coder-Next, improves MXFP4 gpt-oss serving and FP8/INC quantization stability, reduces graph compilation and warmup overhead, and strengthens security.
 
 ---
 
@@ -65,11 +69,10 @@ The vLLM Hardware Plugin for Intel® Gaudi® integrates [Intel® Gaudi® AI acce
     cd ..
     ```
 
-5. Install torchaudio (required by some upstream vLLM models such as QWEN3_5). Use the CPU wheel with `--no-deps` to avoid pulling a conflicting CUDA torch:
+5. Install torchaudio (required by some upstream vLLM models such as QWEN3_5). Use the CPU wheel with `--no-deps` to avoid pulling a conflicting CUDA torch. torchaudio has no release past 2.11.0, so install 2.11.0 instead of matching your PyTorch version:
 
     ```bash
-    TORCH_VERSION=$(python3 -c "import re, torch; print(re.match(r'(\d+\.\d+\.\d+)', torch.__version__).group(1))")
-    pip install --no-deps torchaudio==$TORCH_VERSION --extra-index-url https://download.pytorch.org/whl/cpu
+    pip install --no-deps torchaudio==2.11.0 --extra-index-url https://download.pytorch.org/whl/cpu
     ```
 
     To see all the available installation methods, such as NIXL, see the [Installation](https://vllm-gaudi.readthedocs.io/en/latest/getting_started/installation.html) guide.
